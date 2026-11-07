@@ -507,8 +507,11 @@ chat-history defaults.
 > Tested on one machine (3× RTX 3090 with P2P, and 2 of its cards), no quality benchmark yet; up to 16 requests run
 > at once. See [Known limitations](#known-limitations).
 
-`tools/quant_int8.py` can create an experimental QFN INT8 checkpoint for inspection. Current QEngine cannot load QFN
-INT8 expert weights; do not point `QE_MODEL` at this output. The supported Flash-Next checkpoint remains Intel AutoRound INT4.
+`tools/quant_int8.py` writes a QFN INT8 checkpoint (symmetric W8, one scale per 128 K, `--search` picks the clip
+ratio) and `--check` re-derives every code and scale from the source. The Flash engine loads that output:
+`src/flash/checkpoint.h` reads the safetensors header and `qfn-int8-manifest.json` and takes the format from the
+checkpoint itself, so one `libqflash.so` serves the Intel AutoRound INT4 directory and the QFN INT8 one
+(`QE_MODEL` points at either). The INT8 route is new and unbenchmarked: different quality, not yet a tuned trade-off.
 
 For conversion, `--dev cuda` distributes bounded row blocks across all visible GPUs; `--dev cuda:0` pins work to one GPU.
 
@@ -516,7 +519,7 @@ What the engine does for this model (48 layers: 36 Gated DeltaNet + 12 sparse-at
 with top-10 + a shared expert, 4-stream hyper-connections, a per-layer n-gram embedding table):
 
 - experts split across the cards (3 or 2) in 128-wide groups (on 3 cards weighted 176/160/176, so the middle card
-  can drive a desktop; on 2 cards evenly, `--split` sets one weight per card), INT4 expert GEMV/GEMM; dense parts INT4 (RTN, group 128) or INT8 (QSA attention, lm_head, converted at load);
+  can drive a desktop; on 2 cards evenly, `--split` sets one weight per card), INT4 expert GEMV/GEMM (W8 when the checkpoint is QFN INT8); dense parts INT4 (RTN, group 128) or INT8 (QSA attention, lm_head, converted at load or taken from a QFN INT8 checkpoint);
 - an expert cache: the least-used expert groups live in pinned host memory and are copied into a part of the KV
   pool while they are hot;
 - attention KV in FP8, split by position over the cards, with the indexer's top-512 block selection beyond 2K
@@ -532,6 +535,37 @@ with top-10 + a shared expert, 4-stream hyper-connections, a per-layer n-gram em
   lowest priority (then the most recently admitted) is paused, its KV goes to the RAM archive and its stream pauses
   without an end token; it resumes exactly where it stopped as soon as the others keep their headroom. A reply ends
   early only when a single conversation is larger than the pool.
+
+### INT8 (W8) checkpoints
+
+`tools/quant_int8.py --src <bf16 dir> --out <dir> --ngram-from <table> --kv-from ''` writes `model.safetensors` and
+`model_mtp.safetensors` with every selected matrix as `<base>.weight_packed` (int8 codes, xor 0x80),
+`<base>.weight_scale` (bf16, one per 128 K) and `<base>.weight_shape` (int64); the 128 n-gram tables stay outside the
+output and keep pointing at `--ngram-from`. Selected: the routed experts (`gate_up_proj`, `down_proj`), the shared
+expert, `linear_attn.in_proj_qkv/in_proj_z/out_proj`, `self_attn.q/k/v/o_proj`, the PLE key/value projections and,
+in the MTP head, its attention, shared expert, experts and `fc_embedding`/`fc_hidden`. Everything else is copied
+byte for byte. `--check <dir> --src <bf16 dir>` re-quantizes the source and compares code by code, header by header.
+
+The engine keeps one arithmetic per format: INT4 weights become fp16 fragments, sum in fp16 over a 64-k chunk and
+flush into fp32; INT8 weights feed int8 fragments to the FP32-accumulating tensor-core instruction once per 128-k
+group. Both read the same activation fragments, so the k order of a row and the warp/job reduction are the same
+shape of problem, and a row's result cannot depend on where its expert groups live. Decode reads the packed weights
+with the W8 GEMV; prefill quantizes the activations per (row, group) and uses the W8A8 row GEMM, falling back to
+chunked GEMV when the workspace is too small.
+
+An INT8 expert group is twice an INT4 one, so the resident group count, the cold-group host copy and the part of the
+KV pool that expert streaming borrows are all derived from the format stride; the KV pool itself is unchanged.
+
+`tests/flash_int8_unit.cu` (cmake `-DQE_BUILD_FLASH_INT8_TESTS=ON`) checks the repack bit for bit, the W8 GEMV and
+row GEMM against a reference sum, decode and prefill arithmetic for both formats, and that moving an expert group
+between device memory, pinned host memory and the streamed ring cannot change one bit of the output. With
+`INT8_MODEL=<dir>` it replays the boundary rows of a real checkpoint (experts 0 and 511, groups 0 and 4).
+
+To try it without rebuilding the serving image:
+
+```
+docker build -f Dockerfile.flash-int8 --build-arg BASE_RUNTIME=<qengine image> -t qengine:flash-int8 .
+```
 
 ### Hardware and host memory
 
@@ -936,7 +970,7 @@ server/           app.py (OpenAI + Anthropic API, tool calls, grammars), engine.
 tests/            regression tests: caches, slots, pool, batching, MTP, sampling, grammars, kernels
 tools/            reference.py / reference_vision.py (HF golden dumps), draft_vocab.py (MTP draft vocabulary),
                   convert_flash_next.py / convert_ngram_int8.py / flash_expert_prior.py / flash_cold_experts.py (Flash-Next)
-                  quant_int8.py (experimental QFN INT8 conversion; current runtime cannot load it)
+                  quant_int8.py (QFN INT8 conversion and --check verification of an INT8 output)
 bench/            serving_suite.py (vllm bench serve suite), vllm_cfg_best.sh, compare/ (harness)
 ```
 
