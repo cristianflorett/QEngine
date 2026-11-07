@@ -434,9 +434,9 @@ void Worker::ple_b(Layer& L, int li, int m, int rps) {
     flush_y(m);
     float* key = gates_;
     float* val = proj_;
-    if(format_==WeightFormat::Int8) {
-        rows8(L.ple_key8,pler_,H,key,RW,m,st_);
-        rows8(L.ple_val8,pler_,H,val,H,m,st_);
+    if (format_==WeightFormat::Int8) {
+        rows8(L.ple_key8, pler_, H, key, RW, m, st_);
+        rows8(L.ple_val8, pler_, H, val, H, m, st_);
     } else {
         xh_pack(pler_, H, H, m, pleh_, H, st_);
         gemv_w4h(L.ple_key, pleh_, H, key, RW, m, st_);
@@ -452,7 +452,7 @@ void Worker::ple_b(Layer& L, int li, int m, int rps) {
 void Worker::gdn_b(Layer& L, int li, int m, int rps) {
     const int vl = p_.v1 - p_.v0, kl = p_.k1 - p_.k0;
     const int ch = 2 * kl * DK + vl * DV, ld = ch + vl * DV;
-    if(format_==WeightFormat::Int8) rows8(L.dn_in8,x_,H,proj_,ld,m,st_);
+    if (format_==WeightFormat::Int8) rows8(L.dn_in8, x_, H, proj_, ld, m, st_);
     else gemv_w4h(L.dn_in, xh_, H, proj_, ld, m, st_);
     gemv_w16(L.dn_ab, x_, H, proj2_, 2 * vl, m, st_);
     float* cv = qbuf_;
@@ -468,8 +468,8 @@ void Worker::gdn_b(Layer& L, int li, int m, int rps) {
     k_dn_rec_b<<<dim3(vl, 16, m / rps), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, proj2_, L.A, L.dtb, tab(TB_S, li), tab(TB_RP, li),
                                                        rslot_, bpn_, stepcs_, o, rps);
     k_dn_out<<<dim3(vl, m), 128, 0, st_>>>(o, proj_ + ch, ld, L.dn_norm, vl,
-        format_==WeightFormat::Int8?nullptr:ah_,vl*DV,format_==WeightFormat::Int8?ab_:nullptr);
-    if(format_==WeightFormat::Int8) rows8(L.dn_out8,ab_,vl*DV,part_,H,m,st_);
+        format_==WeightFormat::Int8?nullptr:ah_, vl*DV, format_==WeightFormat::Int8?ab_:nullptr);
+    if (format_==WeightFormat::Int8) rows8(L.dn_out8, ab_, vl*DV, part_, H, m, st_);
     else gemv_w4h(L.dn_out, ah_, vl * DV, part_, H, m, st_);
     KCHK("gdn_b");
 }
@@ -479,7 +479,7 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     const int ql = p_.q1 - p_.q0;
     const int ld = L.qkv.n;
     const KvBase& kb = kvb_.at(kvi_.at(li));
-    if(format_==WeightFormat::Int8) rows8(L.qkv,x_,H,proj_,ld,m,st_);
+    if (format_==WeightFormat::Int8) rows8(L.qkv, x_, H, proj_, ld, m, st_);
     else gemv_w8_rows(L.qkv, x_, H, proj_, ld, m, st_);
     gemv_w16_rows(L.idx, x_, H, proj2_, (IDX_NH + 1) * IDX_HD, m, st_);
     const int nqp = ql, qh0 = p_.q0;
@@ -521,7 +521,7 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     k_xsend<<<dim3(p_.ngpu - 1, std::min(16, (m + 3) / 4)), 256, 0, st_>>>(attn_x_, m, xc, p_);
     k_qsa_comb2<<<dim3(ql, m), HD, 0, st_>>>(attn_x_, m, proj_, ld, ab_, ql * HD, xc, p_, nqp * HD);
     KCHK("qsa_b comb");
-    if(format_==WeightFormat::Int8) rows8(L.o,ab_,ql*HD,part_,H,m,st_);
+    if (format_==WeightFormat::Int8) rows8(L.o, ab_, ql*HD, part_, H, m, st_);
     else gemv_w8_rows(L.o, ab_, ql * HD, part_, H, m, st_);
 }
 
@@ -580,9 +580,9 @@ void Worker::trunk_b(int m, const int* toks, int nseg, int rps) {
 void Worker::mtp_core_b(int m, bool chain, const int* toks, int* out, const int* rp, const int* rb, const int* rs, int rps) {
     const float* hsrc = chain ? Rminb_ : Rsave_;
     k_mtp_prep<<<dim3(m, HC + 1), 256, 0, st_>>>(embed_, toks, hsrc, mtp_pre_e_, mtp_pre_h_, mtp_en_, mtp_hn_);
-    if(format_==WeightFormat::Int8) {
-        rows8(mtp_fce_,mtp_en_,H,mtp_fe_,H,m,st_);
-        rows8(mtp_fch_,mtp_hn_,H,mtp_fh_,H,m*HC,st_);
+    if (format_==WeightFormat::Int8) {
+        rows8(mtp_fce_, mtp_en_, H, mtp_fe_, H, m, st_);
+        rows8(mtp_fch_, mtp_hn_, H, mtp_fh_, H, m*HC, st_);
     } else {
         gemv_w8_rows(mtp_fce_, mtp_en_, H, mtp_fe_, H, m, st_);
         for (int r0 = 0; r0 < m * HC; r0 += kMaxBatchRows)

@@ -105,7 +105,7 @@ int main(int argc, char** argv) try {
     }
     const bool use_mtp = kdraft > 0;
     Checkpoint checkpoint;
-    checkpoint.open(model,use_mtp,env_str("QE_MTP_FILE") ? env_str("QE_MTP_FILE") : "");
+    checkpoint.open(model, use_mtp, env_str("QE_MTP_FILE") ? env_str("QE_MTP_FILE") : "");
     const SafeTensors& st=checkpoint.body;
     const SafeTensors& mst=checkpoint.mtp;
     const SafeTensors& ngram_tensors=checkpoint.ngram_tensors();
@@ -150,7 +150,7 @@ int main(int argc, char** argv) try {
     const auto ngram_span=checkpoint_detail::ngram_span(ngram_tensors,ng8);
     {
         const TensorInfo& emb = st.get("model.language_model.embed_tokens.weight");
-        if(emb.dtype!="BF16" || emb.shape!=std::vector<long long>{VOCAB,H} || emb.nbytes!=(size_t)VOCAB*H*2)
+        if (emb.dtype!="BF16" || emb.shape!=std::vector<long long>{VOCAB, H} || emb.nbytes!=(size_t)VOCAB*H*2)
             throw std::runtime_error("model.language_model.embed_tokens.weight: expected BF16 [248320,2560]");
         ht.embed = (const bf16*)pin_host(emb.data, emb.nbytes);
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
@@ -180,10 +180,10 @@ int main(int argc, char** argv) try {
         const size_t foff=ngram_span.offset;
         const std::string& fpath=ngram_span.file;
         const bool pinned = env_int("FLASH_NGRAM_PIN", 1);  // 0: file mapping (HMM)
-        if(!pinned) for(int device:devs) {
+        if (!pinned) for(int device:devs) {
             int pageable=0;
-            CUDA_CHECK(cudaDeviceGetAttribute(&pageable,cudaDevAttrPageableMemoryAccess,device));
-            CHECK(pageable,"FLASH_NGRAM_PIN=0 needs GPU access to pageable host memory (HMM, NVIDIA open kernel modules)");
+            CUDA_CHECK(cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, device));
+            CHECK(pageable, "FLASH_NGRAM_PIN=0 needs GPU access to pageable host memory (HMM, NVIDIA open kernel modules)");
         }
         if (!pinned && (env_int("FLASH_NGRAM_RANDOM", 1)))  // random rows: no read-around
             madvise((void*)(b & ~(uintptr_t)4095), e - (b & ~(uintptr_t)4095), MADV_RANDOM);
@@ -250,7 +250,7 @@ int main(int argc, char** argv) try {
     std::vector<Worker*> W(ng);
     struct WorkerLifetime {
         const std::vector<Worker*>& workers;
-        ~WorkerLifetime() { for(auto* worker:workers) if(worker) worker->stop_ngram_stage(); }
+        ~WorkerLifetime() { for(auto* worker:workers) if (worker) worker->stop_ngram_stage(); }
     } worker_lifetime{W};
     std::vector<int> nw(ng);
     {
@@ -964,10 +964,10 @@ int main(int argc, char** argv) try {
     return 0;
 }
 catch (const std::exception& ex) {
-    fprintf(stderr,"flash_run: %s\n",ex.what());
+    fprintf(stderr, "flash_run: %s\n", ex.what());
     return 1;
 }
 catch (...) {
-    fprintf(stderr,"flash_run: unknown startup failure\n");
+    fprintf(stderr, "flash_run: unknown startup failure\n");
     return 1;
 }

@@ -351,9 +351,9 @@ struct FE {
     std::thread mon;  // (rank_gen zeroed in start_monitor)
     void stop_threads() {
         quit.store(true);
-        for(auto& thread:pool) if(thread.joinable()) thread.join();
-        if(mon.joinable()) mon.join();
-        for(auto* worker:W) if(worker) worker->stop_ngram_stage();
+        for(auto& thread:pool) if (thread.joinable()) thread.join();
+        if (mon.joinable()) mon.join();
+        for(auto* worker:W) if (worker) worker->stop_ngram_stage();
     }
     ~FE() { stop_threads(); }
     // sequence slots; cs = the slot the single-sequence path (prefill, speculative steps) is bound to
@@ -1303,8 +1303,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     FE* e=owner.get();
     if(!model_dir) throw std::runtime_error("qflash: missing model directory");
     const std::string model = model_dir;
-    e->kmax=env_int("FLASH_MTP_K",3);
-    e->checkpoint.open(model,e->kmax>0,env_str("QE_MTP_FILE")?env_str("QE_MTP_FILE"):"");
+    e->kmax=env_int("FLASH_MTP_K", 3);
+    e->checkpoint.open(model, e->kmax>0, env_str("QE_MTP_FILE")?env_str("QE_MTP_FILE"):"");
     const SafeTensors& ngram_tensors=e->checkpoint.ngram_tensors();
     for (auto& x : split(devices && *devices ? devices : "0,1,2", ',')) e->devs.push_back(std::stoi(x));
     e->ng = e->devs.size();
@@ -1358,11 +1358,11 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     // the model directory has it (51.8 instead of 102.4 GB of host memory; KL vs BF16 below the run-to-run noise,
     // see the README); FLASH_NGRAM=bf16 keeps the BF16 table, FLASH_NGRAM=int8 requires the INT8 one
     const char* ngv = env_str("FLASH_NGRAM");
-    const bool ng8=e->checkpoint.format==WeightFormat::Int8 || (ngv ? !strcmp(ngv,"int8") : ngram_tensors.has("model.language_model.layers.1.ple.ple_embedding.ngram_q8.shard_0"));
+    const bool ng8=e->checkpoint.format==WeightFormat::Int8 || (ngv ? !strcmp(ngv, "int8") : ngram_tensors.has("model.language_model.layers.1.ple.ple_embedding.ngram_q8.shard_0"));
     const auto ngram_span=checkpoint_detail::ngram_span(ngram_tensors,ng8);
     {
         const TensorInfo& emb = e->st.get("model.language_model.embed_tokens.weight");
-        if(emb.dtype!="BF16" || emb.shape!=std::vector<long long>{VOCAB,H} || emb.nbytes!=(size_t)VOCAB*H*2)
+        if (emb.dtype!="BF16" || emb.shape!=std::vector<long long>{VOCAB, H} || emb.nbytes!=(size_t)VOCAB*H*2)
             throw std::runtime_error("model.language_model.embed_tokens.weight: expected BF16 [248320,2560]");
         e->ht.embed = (const bf16*)pin_host(emb.data, emb.nbytes);
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
@@ -1394,7 +1394,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     size_t ng_bytes = 0;
     std::promise<void> ng_prom;
     std::shared_future<void> ng_done = ng_prom.get_future().share();
-    auto ng_th=std::async(std::launch::async,[&] {
+    auto ng_th=std::async(std::launch::async, [&] {
         try {
         const double a = secs();
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
@@ -1416,8 +1416,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         if (!pinned) {
             for(int device:e->devs) {
                 int pma=0;
-                CUDA_CHECK(cudaDeviceGetAttribute(&pma,cudaDevAttrPageableMemoryAccess,device));
-                CHECK(pma,"FLASH_NGRAM_PIN=0 needs GPU access to pageable host memory (HMM, NVIDIA open kernel modules)");
+                CUDA_CHECK(cudaDeviceGetAttribute(&pma, cudaDevAttrPageableMemoryAccess, device));
+                CHECK(pma, "FLASH_NGRAM_PIN=0 needs GPU access to pageable host memory (HMM, NVIDIA open kernel modules)");
             }
             // row reads are random: no read-around on faults (with part of the file cached the kernel keeps
             // read-around on and each 162-byte row miss reads 128 KB: 48 GB read in a 4-minute run)
@@ -1603,11 +1603,11 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     return owner.release();
 }
 catch(const std::exception& ex) {
-    fprintf(stderr,"qflash: %s\n",ex.what());
+    fprintf(stderr, "qflash: %s\n", ex.what());
     return nullptr;
 }
 catch(...) {
-    fprintf(stderr,"qflash: unknown startup failure\n");
+    fprintf(stderr, "qflash: unknown startup failure\n");
     return nullptr;
 }
 

@@ -3433,7 +3433,7 @@ __global__ void k_qsa_comb(const float* __restrict__ all, int ngpu, int m, const
 }
 
 // ------------------------------------------------------------------ MoE
-template<int Bits>
+template <int Bits>
 __device__ __forceinline__ float moe_scale(const void* p, size_t i) {
     if constexpr (Bits == 8) return __bfloat162float(static_cast<const bf16*>(p)[i]);
     else return __half2float(static_cast<const __half*>(p)[i]);
@@ -3458,7 +3458,7 @@ __device__ long long g_rprof[16];
 #else
 #define RP(k) __syncthreads()  // the phase barriers are needed either way
 #endif
-template<int Bits>
+template <int Bits>
 __global__ void __launch_bounds__(512) k_route2(const float* __restrict__ lg, int m, const int* __restrict__ gmap,
                                                 const char* __restrict__ groups, MoeJob* __restrict__ jobs,
                                                 float* __restrict__ jw, int* __restrict__ njobs, int nsplit,
@@ -3634,7 +3634,7 @@ __global__ void __launch_bounds__(512) k_topk_rows(const float* __restrict__ lg,
     }
 }
 __device__ unsigned long long g_jobstat[MAXM + 1][2];  // debug FLASH_JOBSTAT: per row count {jobs, calls} of k_jobs
-template<int Bits>
+template <int Bits>
 __global__ void __launch_bounds__(512) k_jobs(int m, const int* __restrict__ gmap, const char* __restrict__ groups,
                                               ColdTab ct, int ndev, const int* __restrict__ gsel,
                                               const float* __restrict__ gw, const float* __restrict__ gsh,
@@ -3725,7 +3725,7 @@ __global__ void __launch_bounds__(512) k_jobs(int m, const int* __restrict__ gma
 // The last block to finish adds the 5 splits, takes the top-10 of each row with one warp per row (lowest index on
 // ties, as k_topk_rows) and builds the jobs (k_jobs).
 constexpr int RF_TILES = 33, RF_SPLIT = 5;
-template<int Bits>
+template <int Bits>
 __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, const bf16* __restrict__ s,
                                                  const bf16* __restrict__ x, int m, float* __restrict__ part,
                                                  unsigned* __restrict__ cnt, float* __restrict__ lg,
@@ -5087,7 +5087,7 @@ __global__ void __launch_bounds__(256) k_hcu_pf(const uint4* __restrict__ q, con
 }
 // MoE prefill jobs: per expert the rows routed to it (token list + weight), jobs = local groups of hit experts
 // (+ the shared expert: all rows). One block of 512 threads.
-template<int Bits>
+template <int Bits>
 __global__ void __launch_bounds__(512) k_jobs_pf(int C, const int* __restrict__ gmap, const char* __restrict__ groups,
                                                  ColdTab ct, int ndev, const int* __restrict__ gsel,
                                                  const float* __restrict__ gw, const float* __restrict__ gsh,

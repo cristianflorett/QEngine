@@ -135,7 +135,7 @@ constexpr int GRP = 128, NGRP = INTER / GRP;
 constexpr size_t GG_Q = (size_t)2 * GRP * H / 2, GG_S = (size_t)2 * GRP * (H / 128) * 2;
 constexpr size_t GD_Q = (size_t)H * GRP / 2, GD_S = (size_t)H * (GRP / 128) * 2;
 constexpr size_t GRP_BYTES = GG_Q + GG_S + GD_Q + GD_S;
-template<int Bits> struct ExpertLayout {
+template <int Bits> struct ExpertLayout {
     static_assert(Bits == 4 || Bits == 8);
     static constexpr size_t gate_q = (size_t)2 * GRP * H * Bits / 8;
     static constexpr size_t gate_s = GG_S;
@@ -166,7 +166,7 @@ struct ColdTab {
     __host__ __device__ ColdTab(const uintptr_t* p, unsigned char* t) : ptr(p), touch(t) {}
 };
 #ifdef __CUDACC__
-template<int Bits>
+template <int Bits>
 __device__ __forceinline__ const char* grp_ptr(const char* groups, int li, int ndev, const ColdTab& ct, unsigned* coldcnt) {
     if (li < ndev) return groups + (size_t)li * ExpertLayout<Bits>::bytes;
     const int ci = li - ndev;

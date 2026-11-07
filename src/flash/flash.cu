@@ -167,10 +167,10 @@ char* pin_host(const void* src, size_t n, int threads, bool chunked, const std::
 #define NT_BITS_LAUNCH(m, KERNEL, GRID, BLOCK, ...) \
     do { \
         const int nt_ = ((m)+7)/8; \
-        if(nt_==1) KERNEL<Bits,1><<<GRID,BLOCK,0,st_>>>(__VA_ARGS__); \
-        else if(nt_==2) KERNEL<Bits,2><<<GRID,BLOCK,0,st_>>>(__VA_ARGS__); \
-        else if(nt_==3) KERNEL<Bits,3><<<GRID,BLOCK,0,st_>>>(__VA_ARGS__); \
-        else KERNEL<Bits,4><<<GRID,BLOCK,0,st_>>>(__VA_ARGS__); \
+        if (nt_==1) KERNEL<Bits, 1><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__); \
+        else if (nt_==2) KERNEL<Bits, 2><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__); \
+        else if (nt_==3) KERNEL<Bits, 3><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__); \
+        else KERNEL<Bits, 4><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__); \
     } while(0)
 // W16 GEMV over any row count (<= 64 rows per call; ksplit: partial slices at y + s * ystride)
 static const bool g_rows_gemm = env_int("FLASH_ROWS_GEMM", 1);  // smem-staged GEMM (N % 64 == 0)
@@ -641,28 +641,28 @@ W8 load_w8_packed(const SafeTensors& tensors, int n, int k, const std::vector<In
     }
     W8 out;
     out.n = padded; out.k = k;
-    out.q = (uint4*)(w->*alloc)(w8_qbytes(padded,k));
+    out.q = (uint4*)(w->*alloc)(w8_qbytes(padded, k));
     out.s = (bf16*)(w->*alloc)((size_t)padded*(k/128)*2);
     const size_t qb = (size_t)16*k, sb = (size_t)16*(k/128)*2;
     char* host = g_hs.get(qb+sb);
     char* device = (char*)g_s1.get(qb+sb);
     for (int tile=0; tile<padded; tile+=16) {
-        memset(host,128,qb);
+        memset(host, 128, qb);
         auto* scales = (bf16*)(host+qb);
-        std::fill(scales,scales+16*(k/128),__float2bfloat16(1.f));
+        std::fill(scales, scales+16*(k/128), __float2bfloat16(1.f));
         for (size_t bi=0; bi<blocks.size(); ++bi) {
             const auto& b=blocks[bi]; const auto& src=sources[bi];
-            for (int row=std::max(tile,b.dr); row<std::min(tile+16,b.dr+b.rows); ++row) {
+            for (int row=std::max(tile, b.dr); row<std::min(tile+16, b.dr+b.rows); ++row) {
                 const size_t sr=(size_t)(b.r0+row-b.dr);
-                memcpy(host+(size_t)(row-tile)*k+b.dc,src.q->data+sr*src.k+b.c0,b.cols);
+                memcpy(host+(size_t)(row-tile)*k+b.dc, src.q->data+sr*src.k+b.c0, b.cols);
                 memcpy(scales+(size_t)(row-tile)*(k/128)+b.dc/128,
-                       src.s->data+(sr*(src.k/128)+b.c0/128)*2,(size_t)(b.cols/128)*2);
+                       src.s->data+(sr*(src.k/128)+b.c0/128)*2, (size_t)(b.cols/128)*2);
             }
         }
-        CUDA_CHECK(cudaMemcpyAsync(device,host,qb+sb,cudaMemcpyHostToDevice,stream));
-        repack_w8((const int32_t*)device,(const bf16*)(device+qb),16,k,
+        CUDA_CHECK(cudaMemcpyAsync(device, host, qb+sb, cudaMemcpyHostToDevice, stream));
+        repack_w8((const int32_t*)device, (const bf16*)(device+qb), 16, k,
                   const_cast<uint4*>(out.q)+(size_t)tile*k/16,
-                  const_cast<bf16*>(out.s)+(size_t)tile*(k/128),stream);
+                  const_cast<bf16*>(out.s)+(size_t)tile*(k/128), stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
     return out;
@@ -685,8 +685,8 @@ W16 load_w16(int n, int k, const std::vector<Bf16Block>& blocks, Worker* w, void
     return out;
 }
 const bf16* B(const SafeTensors& st, const std::string& n) {
-    const auto& t=T(st,n);
-    if(t.dtype!="BF16" || t.nbytes!=checkpoint_detail::elements(t.shape,n)*2)
+    const auto& t=T(st, n);
+    if (t.dtype!="BF16" || t.nbytes!=checkpoint_detail::elements(t.shape, n)*2)
         throw std::runtime_error(n+": expected BF16 tensor with exact byte extent, got "+t.dtype);
     return (const bf16*)t.data;
 }
@@ -776,12 +776,12 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
         if (!L.full) {
             const std::string d = pre + "linear_attn.";
             if (format_ == WeightFormat::Int8) {
-                L.dn_in8 = load_w8_packed(st,2*kl*DK+2*vl*DV,H,{
-                    {d+"in_proj_qkv",p_.k0*DK,kl*DK,0,H,0,0},
-                    {d+"in_proj_qkv",LNK*DK+p_.k0*DK,kl*DK,0,H,kl*DK,0},
-                    {d+"in_proj_qkv",2*LNK*DK+p_.v0*DV,vl*DV,0,H,2*kl*DK,0},
-                    {d+"in_proj_z",p_.v0*DV,vl*DV,0,H,2*kl*DK+vl*DV,0}},this,A,st_);
-                L.dn_out8 = load_w8_packed(st,H,vl*DV,{{d+"out_proj",0,H,p_.v0*DV,vl*DV,0,0}},this,A,st_);
+                L.dn_in8 = load_w8_packed(st, 2*kl*DK+2*vl*DV, H, {
+                    {d+"in_proj_qkv", p_.k0*DK, kl*DK, 0, H, 0, 0},
+                    {d+"in_proj_qkv", LNK*DK+p_.k0*DK, kl*DK, 0, H, kl*DK, 0},
+                    {d+"in_proj_qkv", 2*LNK*DK+p_.v0*DV, vl*DV, 0, H, 2*kl*DK, 0},
+                    {d+"in_proj_z", p_.v0*DV, vl*DV, 0, H, 2*kl*DK+vl*DV, 0}}, this, A, st_);
+                L.dn_out8 = load_w8_packed(st, H, vl*DV, {{d+"out_proj", 0, H, p_.v0*DV, vl*DV, 0, 0}}, this, A, st_);
             } else {
             L.dn_in = load_w4(st, {{d + "in_proj_qkv", p_.k0 * DK, p_.k1 * DK},
                                    {d + "in_proj_qkv", LNK * DK + p_.k0 * DK, LNK * DK + p_.k1 * DK},
@@ -819,20 +819,20 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
             const int nqp = qsa_a_ ? NQ : ql, qh0 = qsa_a_ ? 0 : p_.q0;
             if (format_==WeightFormat::Int8) {
                 std::vector<Int8Block> blocks;
-                for(int h=0;h<nqp;++h) blocks.push_back({a+"q_proj",(qh0+h)*2*HD,HD,0,H,h*HD,0});
-                for(int h=p_.q0;h<p_.q1;++h) blocks.push_back({a+"q_proj",h*2*HD+HD,HD,0,H,nqp*HD+(h-p_.q0)*HD,0});
-                blocks.push_back({a+"k_proj",0,NKV*HD,0,H,(nqp+ql)*HD,0});
-                blocks.push_back({a+"v_proj",0,NKV*HD,0,H,(nqp+ql+NKV)*HD,0});
-                L.qkv=load_w8_packed(st,(nqp+ql+2*NKV)*HD,H,blocks,this,A,st_);
-                if(qx_on_) {
+                for(int h=0;h<nqp;++h) blocks.push_back({a+"q_proj", (qh0+h)*2*HD, HD, 0, H, h*HD, 0});
+                for(int h=p_.q0;h<p_.q1;++h) blocks.push_back({a+"q_proj", h*2*HD+HD, HD, 0, H, nqp*HD+(h-p_.q0)*HD, 0});
+                blocks.push_back({a+"k_proj", 0, NKV*HD, 0, H, (nqp+ql)*HD, 0});
+                blocks.push_back({a+"v_proj", 0, NKV*HD, 0, H, (nqp+ql+NKV)*HD, 0});
+                L.qkv=load_w8_packed(st, (nqp+ql+2*NKV)*HD, H, blocks, this, A, st_);
+                if (qx_on_) {
                     std::vector<Int8Block> peers; int j=0;
-                    for(int g=0;g<p_.ngpu;++g) if(g!=p_.rank)
-                        for(int h=g*QPC(p_);h<(g+1)*QPC(p_);++h,++j)
-                            peers.push_back({a+"q_proj",h*2*HD,HD,0,H,j*HD,0});
-                    L.qx=load_w8_packed(st,j*HD,H,peers,this,A,st_);
-                    if(!qxb_) qxb_=(float*)dalloc((size_t)PFM*j*HD*4);
+                    for(int g=0;g<p_.ngpu;++g) if (g!=p_.rank)
+                        for(int h=g*QPC(p_);h<(g+1)*QPC(p_);++h, ++j)
+                            peers.push_back({a+"q_proj", h*2*HD, HD, 0, H, j*HD, 0});
+                    L.qx=load_w8_packed(st, j*HD, H, peers, this, A, st_);
+                    if (!qxb_) qxb_=(float*)dalloc((size_t)PFM*j*HD*4);
                 }
-                L.o=load_w8_packed(st,H,ql*HD,{{a+"o_proj",0,H,p_.q0*HD,ql*HD,0,0}},this,A,st_);
+                L.o=load_w8_packed(st, H, ql*HD, {{a+"o_proj", 0, H, p_.q0*HD, ql*HD, 0, 0}}, this, A, st_);
             } else {
             std::vector<Bf16Block> qb;
             for (int h = 0; h < nqp; h++) qb.push_back({q + (size_t)(qh0 + h) * 2 * HD * H, H, HD, H, h * HD, 0});
@@ -880,9 +880,9 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
         }
         if (li == PLE_LAYER) {
             const std::string pl = pre + "ple.";
-            if(format_==WeightFormat::Int8) {
-                L.ple_key8=load_w8_packed(st,RW,H,{{pl+"key_proj",0,RW,0,H,0,0}},this,A,st_);
-                L.ple_val8=load_w8_packed(st,H,H,{{pl+"value_proj",0,H,0,H,0,0}},this,A,st_);
+            if (format_==WeightFormat::Int8) {
+                L.ple_key8=load_w8_packed(st, RW, H, {{pl+"key_proj", 0, RW, 0, H, 0, 0}}, this, A, st_);
+                L.ple_val8=load_w8_packed(st, H, H, {{pl+"value_proj", 0, H, 0, H, 0, 0}}, this, A, st_);
             } else {
                 L.ple_key = load_w4(st, {{pl + "key_proj", 0, RW}}, 0, -1, false, this, A, st_);
                 L.ple_val = load_w4(st, {{pl + "value_proj", 0, H}}, 0, -1, false, this, A, st_);
@@ -892,8 +892,8 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
             L.ple_nc = bf_dev(B(st, pl + "norm_conv.weight"), RW);
             L.ple_conv = bf_dev(B(st, pl + "conv1d.weight"), (size_t)RW * 4);
         }
-        if(format_==WeightFormat::Int8)
-            fprintf(stderr,"[flash] GPU%d %s %s projections%s loaded directly from packed INT8; BF16 scales preserved\n",
+        if (format_==WeightFormat::Int8)
+            fprintf(stderr, "[flash] GPU%d %s %s projections%s loaded directly from packed INT8; BF16 scales preserved\n",
                     dev_,pre.c_str(),L.full?"QSA q/k/v/o":"DeltaNet qkv/z/out",li==PLE_LAYER?" + PLE key/value":"");
     };
     L_.resize(LAYERS);
@@ -903,10 +903,10 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
         const SafeTensors& ms = *mst;
         load_layer(ms, mtp_, "mtp.layers.0.", -1);
         mtp_mixer_ = hc_from(ms, "mtp.hyper_connection_mixer.", false);
-        if(format_==WeightFormat::Int8) {
-            mtp_fce_=load_w8_packed(ms,H,H,{{"mtp.fc_embedding",0,H,0,H,0,0}},this,A,st_);
-            mtp_fch_=load_w8_packed(ms,H,H,{{"mtp.fc_hidden",0,H,0,H,0,0}},this,A,st_);
-            fprintf(stderr,"[flash] GPU%d MTP embedding/hidden FC loaded directly from packed INT8 [2560,2560]\n",dev_);
+        if (format_==WeightFormat::Int8) {
+            mtp_fce_=load_w8_packed(ms, H, H, {{"mtp.fc_embedding", 0, H, 0, H, 0, 0}}, this, A, st_);
+            mtp_fch_=load_w8_packed(ms, H, H, {{"mtp.fc_hidden", 0, H, 0, H, 0, 0}}, this, A, st_);
+            fprintf(stderr, "[flash] GPU%d MTP embedding/hidden FC loaded directly from packed INT8 [2560,2560]\n", dev_);
         } else {
             mtp_fce_ = load_w8(H, H, {{B(ms, "mtp.fc_embedding.weight"), H, H, H, 0, 0}}, this, A, st_);
             mtp_fch_ = load_w8(H, H, {{B(ms, "mtp.fc_hidden.weight"), H, H, H, 0, 0}}, this, A, st_);
@@ -1004,14 +1004,14 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
                                  {&T(st, sp + (int8 ? "gate_proj.weight_packed" : "gate_up_proj.weight_packed")),
                                   &T(st, sp + (int8 ? "gate_proj.weight_scale" : "gate_up_proj.weight_scale")),
                                   &T(st, sp + "down_proj.weight_packed"), &T(st, sp + "down_proj.weight_scale")}};
-    if(int8) {
-        checkpoint_detail::validate_int8_tensor(st,ep+"gate_up_proj",{NE,2*INTER,H});
-        checkpoint_detail::validate_int8_tensor(st,ep+"down_proj",{NE,H,INTER});
-        for(const char* n:{"gate_proj","up_proj"}) checkpoint_detail::validate_int8_tensor(st,sp+n,{INTER,H});
-        checkpoint_detail::validate_int8_tensor(st,sp+"down_proj",{H,INTER});
+    if (int8) {
+        checkpoint_detail::validate_int8_tensor(st, ep+"gate_up_proj", {NE, 2*INTER, H});
+        checkpoint_detail::validate_int8_tensor(st, ep+"down_proj", {NE, H, INTER});
+        for(const char* n:{"gate_proj", "up_proj"}) checkpoint_detail::validate_int8_tensor(st, sp+n, {INTER, H});
+        checkpoint_detail::validate_int8_tensor(st, sp+"down_proj", {H, INTER});
     }
     const int pack = int8 ? 4 : 8;
-    const auto* upq = int8 ? &T(st,sp+"up_proj.weight_packed") : nullptr;
+    const auto* upq = int8 ? &T(st, sp+"up_proj.weight_packed") : nullptr;
     const auto* ups = int8 ? &T(st,sp+"up_proj.weight_scale") : nullptr;
     // staging of CH groups per batch, one record per group: gate_up rows [256][320] int32 + [256][20] f16, down
     // [2560][16] int32 + [2560][1] f16. Two pinned host + device buffers: the gather of batch j + 1 (FLASH_LOAD_THREADS
@@ -1039,33 +1039,33 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
         const int e = k / NGRP, g = k % NGRP, sh = e == NE, ee = sh ? 0 : e;
         const char* gq = q[sh][0]->data + (size_t)ee * 2 * INTER * (H / pack) * 4;
         const char* gs = q[sh][1]->data + (size_t)ee * 2 * INTER * (H / 128) * 2;
-        auto advice = [&](const char* data,size_t bytes) {
-            if(!int8) return;
+        auto advice = [&](const char* data, size_t bytes) {
+            if (!int8) return;
             const uintptr_t start=(uintptr_t)data & ~(uintptr_t)4095;
             const uintptr_t end=(uintptr_t)data+bytes;
             for(uintptr_t a=start;a<end;a+=(size_t)8<<20)
-                madvise((void*)a,std::min<size_t>(end-a,(size_t)8<<20),MADV_WILLNEED);
+                madvise((void*)a, std::min<size_t>(end-a, (size_t)8<<20), MADV_WILLNEED);
         };
         for (int half = 0; half < 2; half++) {
             const bool separate=int8 && sh && half;
             const char* gqsrc=separate ? upq->data : gq;
             const char* gssrc=separate ? ups->data : gs;
             const int row0=(int8 && sh ? 0 : half*INTER)+g*GRP;
-            advice(gqsrc+(size_t)row0*(H/pack)*4,(size_t)GRP*(H/pack)*4);
+            advice(gqsrc+(size_t)row0*(H/pack)*4, (size_t)GRP*(H/pack)*4);
             advice(gssrc+(size_t)row0*(H/128)*2,(size_t)GRP*(H/128)*2);
             for (int i = 0; i < GRP; i++) {
                 const int row=row0+i;
                 const int dest=int8 ? (i/8)*16+half*8+i%8 : half*GRP+i;
-                memcpy(&hgq[(size_t)dest*(H/pack)],gqsrc+(size_t)row*(H/pack)*4,(size_t)(H/pack)*4);
+                memcpy(&hgq[(size_t)dest*(H/pack)], gqsrc+(size_t)row*(H/pack)*4, (size_t)(H/pack)*4);
                 memcpy(&hgs[(size_t)dest*(H/128)],gssrc+(size_t)row*(H/128)*2,H/128*2);
             }
         }
         const char* dq = q[sh][2]->data + (size_t)ee * H * (INTER / pack) * 4;
         const char* ds = q[sh][3]->data + (size_t)ee * H * (INTER / 128) * 2;
-        advice(dq,(size_t)H*(INTER/pack)*4);
+        advice(dq, (size_t)H*(INTER/pack)*4);
         advice(ds,(size_t)H*(INTER/128)*2);
         for (int row = 0; row < H; row++) {
-            memcpy(&hdq[(size_t)row*(GRP/pack)],dq+((size_t)row*(INTER/pack)+g*(GRP/pack))*4,(size_t)(GRP/pack)*4);
+            memcpy(&hdq[(size_t)row*(GRP/pack)], dq+((size_t)row*(INTER/pack)+g*(GRP/pack))*4, (size_t)(GRP/pack)*4);
             memcpy(&hds[row],ds+((size_t)row*(INTER/128)+g)*2,2);
         }
     };
@@ -1094,9 +1094,9 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
             uint16_t* dgs = (uint16_t*)(dgq + gqw);
             int32_t* ddq = (int32_t*)(dgs + gsw);
             uint16_t* dds = (uint16_t*)(ddq + dqw);
-            if(int8) {
-                repack_w8(dgq,(const bf16*)dgs,2*GRP,H,(uint4*)dst,(bf16*)(dst+ExpertLayout<8>::gs),st_);
-                repack_w8(ddq,(const bf16*)dds,H,GRP,(uint4*)(dst+ExpertLayout<8>::dq),(bf16*)(dst+ExpertLayout<8>::ds),st_);
+            if (int8) {
+                repack_w8(dgq, (const bf16*)dgs, 2*GRP, H, (uint4*)dst, (bf16*)(dst+ExpertLayout<8>::gs), st_);
+                repack_w8(ddq, (const bf16*)dds, H, GRP, (uint4*)(dst+ExpertLayout<8>::dq), (bf16*)(dst+ExpertLayout<8>::ds), st_);
             } else {
                 glu_interleave_rows(dgq, (const bf16*)dgs, 2 * GRP, H, (int32_t*)tmp, (bf16*)(tmp + gqw * 4), st_);
                 repack_w4((const int32_t*)tmp, (const bf16*)(tmp + gqw * 4), 2 * GRP, H, (uint4*)dst, (bf16*)(dst + GG_Q), st_);
@@ -1111,8 +1111,8 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     for (auto& x : ev) CUDA_CHECK(cudaEventDestroy(x));
     g_s1.release();
     g_s2.release();
-    if(int8) fprintf(stderr,"[flash] GPU%d %s native W8 experts: %d device + %d host groups, stride %zu, GPU %.3f GB cold %.3f GB; BF16 scales preserved\n",
-        dev_,pre.c_str(),nl,nh,group_bytes_,nl*(double)group_bytes_/1e9,nh*(double)group_bytes_/1e9);
+    if (int8) fprintf(stderr, "[flash] GPU%d %s native W8 experts: %d device + %d host groups, stride %zu, GPU %.3f GB cold %.3f GB; BF16 scales preserved\n",
+        dev_, pre.c_str(), nl, nh, group_bytes_, nl*(double)group_bytes_/1e9, nh*(double)group_bytes_/1e9);
 }
 
 // FLASH_KV=ram (KV of the QSA layers in pinned host RAM, VRAM block cache) | vram (the pool in VRAM, as before);
@@ -2773,7 +2773,7 @@ void Worker::gdn(Layer& L, int li, int pos, int m) {
     const int ch = 2 * kl * DK + vl * DV, ld = ch + vl * DV;
     static const int pfx = env_int("FLASH_PFX", 0);  // debug: bit0 GDN, bit1 MoE pf paths off
     if (pf_ && !(pfx & 1)) {  // prefill: tensor-core GEMMs, rows committed at once
-        if(format_==WeightFormat::Int8) rows8(L.dn_in8,x_,H,proj_,ld,m,st_);
+        if (format_==WeightFormat::Int8) rows8(L.dn_in8, x_, H, proj_, ld, m, st_);
         else gemm_w4(L.dn_in, x_, H, proj_, ld, m, st_);
         gemv_w16_rows(L.dn_ab, x_, H, proj2_, 2 * vl, m, st_);
         float* cv = qbuf_;
@@ -2804,7 +2804,7 @@ void Worker::gdn(Layer& L, int li, int pos, int m) {
                                                    posd_ + 1, stepc_, o, m, true);
         k_dn_out<<<dim3(vl, m), 128, 0, st_>>>(o, proj_ + ch, ld, L.dn_norm, vl, nullptr, vl * DV, ab_);
         KCHK("dn pf");
-        if(format_==WeightFormat::Int8) rows8(L.dn_out8,ab_,vl*DV,part_,H,m,st_);
+        if (format_==WeightFormat::Int8) rows8(L.dn_out8, ab_, vl*DV, part_, H, m, st_);
         else gemm_w4(L.dn_out, ab_, vl * DV, part_, H, m, st_);
         return;
     }
@@ -2816,7 +2816,7 @@ void Worker::gdn(Layer& L, int li, int pos, int m) {
         gemv_w16(L.dn_ab, x_, H, proj2_, 2 * vl, m, pfs_);
         CUDA_CHECK(cudaEventRecord(pfe1_, pfs_));
     }
-    if(format_==WeightFormat::Int8) rows8(L.dn_in8,x_,H,proj_,ld,m,st_);
+    if (format_==WeightFormat::Int8) rows8(L.dn_in8, x_, H, proj_, ld, m, st_);
     else gemv_w4h(L.dn_in, xh_, H, proj_, ld, m, st_);
     if (!abp) gemv_w16(L.dn_ab, x_, H, proj2_, 2 * vl, m, st_);
     float* cv = qbuf_;
@@ -2830,7 +2830,7 @@ void Worker::gdn(Layer& L, int li, int pos, int m) {
     k_dn_out<<<dim3(vl, m), 128, 0, st_>>>(o, proj_ + ch, ld, L.dn_norm, vl,
         format_==WeightFormat::Int8?nullptr:ah_, vl * DV, format_==WeightFormat::Int8?ab_:nullptr);
     KCHK("k_dn_out");
-    if(format_==WeightFormat::Int8) rows8(L.dn_out8,ab_,vl*DV,part_,H,m,st_);
+    if (format_==WeightFormat::Int8) rows8(L.dn_out8, ab_, vl*DV, part_, H, m, st_);
     else gemv_w4h(L.dn_out, ah_, vl * DV, part_, H, m, st_);
     KCHK("dn_out gemv");
 }
@@ -3255,12 +3255,12 @@ void Worker::moe(Layer& L, int m) {
                 CUDA_CHECK(cudaMemcpyAsync((char*)xqsnap_ + (size_t)pfbn_ * H * 2, pftl_, (size_t)m * (TOPK + 1) * 4, cudaMemcpyDeviceToDevice, st_));
             }
             lend_use(pfact_, (size_t)m * (TOPK + 1) * NGRP * GRP * 2, "MoE activations (pfact_)");
-            k_moe_gu_q<Bits,64,1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
+            k_moe_gu_q<Bits, 64, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
             static const bool gu2x = env_int("FLASH_DBG_GU2X", 0);  // debug: gate_up twice
             if (gu2x && actsnap_) {
                 const size_t rows = pfact_bytes_ / (GRP * 2);
                 CUDA_CHECK(cudaMemcpyAsync(actsnap_, pfact_, pfact_bytes_, cudaMemcpyDeviceToDevice, st_));
-                k_moe_gu_q<Bits,64,1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
+                k_moe_gu_q<Bits, 64, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
                 k_cmp_rows<<<(unsigned)rows, 64, 0, st_>>>(reinterpret_cast<const unsigned*>(pfact_), reinterpret_cast<const unsigned*>(actsnap_), (int)rows, GRP / 2, xqrec_, li_dbg, 2);
             }
             if (xqchk && xqsnap_) {
@@ -3283,12 +3283,12 @@ void Worker::moe(Layer& L, int m) {
                 const int nact = m * (TOPK + 1) * maxloc_;  // bound of the act rows of this part
                 k_act_to_q<<<(nact * 8 + 255) / 256, 256, 0, st_>>>(pfact_, nact);
                 static const int dtt = env_int("FLASH_MOE_DQT", 2);
-                if (dtt == 1) k_moe_dn_q<Bits,1><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, SlotBuf{moe_slots_, moe_slot_rows_, moe_slots2_});
-                else k_moe_dn_q<Bits,2><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, SlotBuf{moe_slots_, moe_slot_rows_, moe_slots2_});
+                if (dtt == 1) k_moe_dn_q<Bits, 1><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, SlotBuf{moe_slots_, moe_slot_rows_, moe_slots2_});
+                else k_moe_dn_q<Bits, 2><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, SlotBuf{moe_slots_, moe_slot_rows_, moe_slots2_});
             }
             k_moe_sum<<<m, 320, 0, st_>>>(SlotBuf{moe_slots_, moe_slot_rows_, moe_slots2_}, pfinv_, m * TOPK, L.gmap, part_);
         } else {
-            k_moe_dn_pf<Bits,2><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pftl_, pfact_, part_, detpart_);
+            k_moe_dn_pf<Bits, 2><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pftl_, pfact_, part_, detpart_);
         }
         KCHK("k_moe_dn_pf");
         if (detpart_) k_fx_to_f<<<256, 256, 0, st_>>>(detpart_, part_, (size_t)m * H);
@@ -3348,7 +3348,7 @@ void Worker::moe(Layer& L, int m) {
     NT_BITS_LAUNCH(m, k_moe_dn, H / 16, 256, jobs_, njobs_, acth_, part_, m);
     KCHK("k_moe_dn");
     };
-    if(format_==WeightFormat::Int8) run(std::integral_constant<int,8>{});
+    if (format_==WeightFormat::Int8) run(std::integral_constant<int, 8>{});
     else run(std::integral_constant<int,4>{});
 }
 
@@ -3357,9 +3357,9 @@ void Worker::ple(Layer& L, int pos, int m, const bf16* rows) {
     flush_y(m);
     float* key = gates_;
     float* val = proj_;
-    if(format_==WeightFormat::Int8) {
-        rows8(L.ple_key8,pler_,H,key,RW,m,st_);
-        rows8(L.ple_val8,pler_,H,val,H,m,st_);
+    if (format_==WeightFormat::Int8) {
+        rows8(L.ple_key8, pler_, H, key, RW, m, st_);
+        rows8(L.ple_val8, pler_, H, val, H, m, st_);
     } else if (pf_) {
         gemm_w4(L.ple_key, pler_, H, key, RW, m, st_);
         gemm_w4(L.ple_val, pler_, H, val, H, m, st_);
@@ -3544,7 +3544,7 @@ void Worker::start_ngram_stage(const HostTables* ht) {
     // the host side: poll the request, copy the rows (page cache / disk through the file mapping), report done
     const bool slog = env_int("FLASH_NGRAM_STAGE_LOG", 0);
     const int rank = p_.rank;
-    ng_stage_stop_.store(false,std::memory_order_release);
+    ng_stage_stop_.store(false, std::memory_order_release);
     ng_stage_thread_=std::thread([this,ht,req,stage,flags,slog,rank] {
         unsigned last = 0;
         double tsum = 0, tmax = 0;
@@ -3577,8 +3577,8 @@ void Worker::start_ngram_stage(const HostTables* ht) {
 void Worker::stop_ngram_stage() {
     CUDA_CHECK(cudaSetDevice(dev_));
     CUDA_CHECK(cudaDeviceSynchronize());
-    if(!ng_stage_thread_.joinable()) return;
-    ng_stage_stop_.store(true,std::memory_order_release);
+    if (!ng_stage_thread_.joinable()) return;
+    ng_stage_stop_.store(true, std::memory_order_release);
     ng_stage_thread_.join();
 }
 
@@ -3626,9 +3626,9 @@ void Worker::mtp_core(int m, bool chain, const int* toks, int* out, const int* l
     const float* hsrc = chain ? Rmin_ : Rsave_;
     k_mtp_prep<<<dim3(m, HC + 1), 256, 0, st_>>>(embed_, toks, hsrc, mtp_pre_e_, mtp_pre_h_, mtp_en_, mtp_hn_);
     KCHK("k_mtp_prep");
-    if(format_==WeightFormat::Int8) {
-        rows8(mtp_fce_,mtp_en_,H,mtp_fe_,H,m,st_);
-        rows8(mtp_fch_,mtp_hn_,H,mtp_fh_,H,m*HC,st_);
+    if (format_==WeightFormat::Int8) {
+        rows8(mtp_fce_, mtp_en_, H, mtp_fe_, H, m, st_);
+        rows8(mtp_fch_, mtp_hn_, H, mtp_fh_, H, m*HC, st_);
     } else {
         gemv_w8_rows(mtp_fce_, mtp_en_, H, mtp_fe_, H, m, st_);
         for (int r0 = 0; r0 < m * HC; r0 += kMaxBatchRows)
