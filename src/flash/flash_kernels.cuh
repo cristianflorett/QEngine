@@ -3401,33 +3401,6 @@ __device__ __forceinline__ float moe_scale(const void* p, size_t i) {
     else return __half2float(static_cast<const __half*>(p)[i]);
 }
 
-// XH activations retain their column permutation and factor 16; W8 products must accumulate in FP32.
-__device__ __forceinline__ void moe_w8_dot(float acc[4], const uint4* q, const void* s,
-                                         int r, int K, int gb, int ge, const __half* x) {
-    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-    for (int gi = gb; gi < ge; gi++) {
-        float c[4] = {};
-#pragma unroll
-        for (int i = 0; i < 4; i++) {
-            const uint4 w = __ldg(q + ((size_t)r * (K / 32) + gi * 4 + i) * 32 + lane);
-            const uint32_t ws[4] = {w.x, w.y, w.z, w.w};
-#pragma unroll
-            for (int h = 0; h < 2; h++) {
-                uint32_t a[4];
-                a_from_w8(ws[2 * h], ws[2 * h + 1], a);
-                const int k = gi * 128 + i * 32 + h * 16 + 2 * t;
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(x + xh_pos(k));
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(x + xh_pos(k + 8));
-                mma16(c, a, b0, b1);
-            }
-        }
-        const float sg = moe_scale<8>(s, ((size_t)r * (K / 128) + gi) * 16 + g) * kXhScale;
-        const float sg8 = moe_scale<8>(s, ((size_t)r * (K / 128) + gi) * 16 + g + 8) * kXhScale;
-        acc[0] = __fmaf_rn(c[0], sg, acc[0]); acc[1] = __fmaf_rn(c[1], sg, acc[1]);
-        acc[2] = __fmaf_rn(c[2], sg8, acc[2]); acc[3] = __fmaf_rn(c[3], sg8, acc[3]);
-    }
-}
-
 // Router: softmax over 512, top-10 (value desc, index asc), renormalized (norm_topk_prob); shared gate sigmoid.
 // Jobs = local 128-wide intermediate groups of every expert hit by any row (+ the shared expert's local groups),
 // in (expert, group) order; jw[job][t] = routing weight of row t (0 if not routed). One block of 512 threads.
@@ -4515,6 +4488,7 @@ __global__ void __launch_bounds__(128) k_moe_gu_g(const MoeJob* __restrict__ job
 }
 // down: one block per 16 output rows, 8 warps split the job list (as k_moe_dn); each job's tiles cover only its rows,
 // the fp32 sums live in shared memory per (warp, batch row) and are added over the warps in order at the end
+template <int Bits>
 __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ jobs, const int* __restrict__ njobs,
                                                   const int* __restrict__ jrow, const __half* __restrict__ acth,
                                                   float* __restrict__ part, int m) {
@@ -4529,18 +4503,21 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
     float (*sa)[16] = sacc[warp];
     // software pipeline: the next job's weights, scales, row count, first-tile rows and activations are loaded while
     // this one computes (the activation slot g is read even past the count: those MMA columns are discarded)
-    struct Pre { uint4 w0, w1, b[4]; float s0, s8; int cnt, r0, r1; };
+    constexpr int NW = Bits / 2;  // one job = one 128-k group: 2 INT4 / 4 W8 weight uint4 per 16-row tile
+    struct Pre { uint4 w[NW], b[4]; float s0, s8; int cnt, r0, r1; };
     auto load = [&](int jj, Pre& p) {
         const MoeJob jb = jobs[jj];
-        const uint4* qp = jb.dq + (size_t)r * 2 * 32 + lane;
-        p.w0 = __ldg(qp); p.w1 = __ldg(qp + 32);
-        p.s0 = __half2float(jb.ds[r * 16 + g]) * kXhScale; p.s8 = __half2float(jb.ds[r * 16 + g + 8]) * kXhScale;
+        const uint4* qp = jb.dq + (size_t)r * NW * 32 + lane;
+#pragma unroll
+        for (int q = 0; q < NW; q++) p.w[q] = __ldg(qp + (size_t)q * 32);
+        p.s0 = moe_scale<Bits>(jb.ds, (size_t)r * 16 + g) * kXhScale;
+        p.s8 = moe_scale<Bits>(jb.ds, (size_t)r * 16 + g + 8) * kXhScale;
         const int* rl = jrow + jj * (MAXM + 1);
         p.cnt = rl[0]; p.r0 = rl[1 + 2 * t4]; p.r1 = rl[2 + 2 * t4];
         const uint4* xr = reinterpret_cast<const uint4*>(acth + ((size_t)jj * MAXM + g) * GRP + t4 * 16);
         p.b[0] = xr[0]; p.b[1] = xr[1]; p.b[2] = xr[8]; p.b[3] = xr[9];
     };
-    auto tile = [&](const uint4& w0, const uint4& w1, float sg, float sg8, const uint4* bb4, int cnt, int t0, int row0, int row1) {
+    auto tile = [&](const uint4* w, float sg, float sg8, const uint4* bb4, int cnt, int t0, int row0, int row1) {
         const int n0 = t0 + 2 * t4, n1 = n0 + 1;
         if (n0 >= cnt) row0 = -1;
         if (n1 >= cnt) row1 = -1;
@@ -4549,20 +4526,45 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
         acc[2] = row0 >= 0 ? sa[row0][g + 8] : 0.f;
         acc[1] = row1 >= 0 ? sa[row1][g] : 0.f;
         acc[3] = row1 >= 0 ? sa[row1][g + 8] : 0.f;
+        if constexpr (Bits == 4) {
 #pragma unroll
-        for (int c = 0; c < 2; c++) {
-            const uint4 wc = c ? w1 : w0;
-            uint32_t hacc[2] = {0u, 0u};
-            const uint4 b0 = bb4[c * 2], b1 = bb4[c * 2 + 1];
-            const uint32_t words[4] = {wc.x, wc.y, wc.z, wc.w};
+            for (int c = 0; c < 2; c++) {
+                const uint4 wc = w[c];
+                uint32_t hacc[2] = {0u, 0u};
+                const uint4 b0 = bb4[c * 2], b1 = bb4[c * 2 + 1];
+                const uint32_t words[4] = {wc.x, wc.y, wc.z, wc.w};
 #pragma unroll
-            for (int q = 0; q < 4; q++) {
-                uint32_t a[4];
-                xh_dequant(words[q], a);
-                const uint4& bb = (q >> 1) ? b1 : b0;
-                xh_mma(hacc, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
+                for (int q = 0; q < 4; q++) {
+                    uint32_t a[4];
+                    xh_dequant(words[q], a);
+                    const uint4& bb = (q >> 1) ? b1 : b0;
+                    xh_mma(hacc, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
+                }
+                xh_flush(acc, hacc, sg, sg8);
             }
-            xh_flush(acc, hacc, sg, sg8);
+        } else {
+            // W8: the group's eight 16-k steps in one fp32 MMA sum, then the bf16 scale of these two rows
+            float cw[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int c = 0; c < 2; c++) {
+                const uint4 b0 = bb4[c * 2], b1 = bb4[c * 2 + 1];
+#pragma unroll
+                for (int s = 0; s < 2; s++) {
+                    const uint4 wc = w[2 * c + s];
+                    const uint32_t words[4] = {wc.x, wc.y, wc.z, wc.w};
+#pragma unroll
+                    for (int q = 0; q < 2; q++) {
+                        uint32_t a[4];
+                        a_from_w8(words[2 * q], words[2 * q + 1], a);
+                        const uint4& bb = s ? b1 : b0;
+                        mma16(cw, a, q ? bb.z : bb.x, q ? bb.w : bb.y);
+                    }
+                }
+            }
+            acc[0] = __fmaf_rn(cw[0], sg, acc[0]);
+            acc[1] = __fmaf_rn(cw[1], sg, acc[1]);
+            acc[2] = __fmaf_rn(cw[2], sg8, acc[2]);
+            acc[3] = __fmaf_rn(cw[3], sg8, acc[3]);
         }
         if (row0 >= 0) { sa[row0][g] = acc[0]; sa[row0][g + 8] = acc[2]; }
         if (row1 >= 0) { sa[row1][g] = acc[1]; sa[row1][g + 8] = acc[3]; }
@@ -4573,14 +4575,14 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
     for (int jj = jb0; jj < jb1; jj++) {
         cur = nxt;
         if (jj + 1 < jb1) load(jj + 1, nxt);
-        tile(cur.w0, cur.w1, cur.s0, cur.s8, cur.b, cur.cnt, 0, cur.r0, cur.r1);
+        tile(cur.w, cur.s0, cur.s8, cur.b, cur.cnt, 0, cur.r0, cur.r1);
         for (int t0 = 8; t0 < cur.cnt; t0 += 8) {  // further tiles (shared expert, popular experts): direct loads
             const int* rl = jrow + jj * (MAXM + 1);
             const int sl = t0 + g < cur.cnt ? t0 + g : 0;
             const uint4* xr = reinterpret_cast<const uint4*>(acth + ((size_t)jj * MAXM + sl) * GRP + t4 * 16);
             uint4 bb4[4] = {xr[0], xr[1], xr[8], xr[9]};
             const int n0 = t0 + 2 * t4;
-            tile(cur.w0, cur.w1, cur.s0, cur.s8, bb4, cur.cnt, t0, n0 < cur.cnt ? rl[1 + n0] : -1, n0 + 1 < cur.cnt ? rl[2 + n0] : -1);
+            tile(cur.w, cur.s0, cur.s8, bb4, cur.cnt, t0, n0 < cur.cnt ? rl[1 + n0] : -1, n0 + 1 < cur.cnt ? rl[2 + n0] : -1);
         }
     }
     __syncthreads();
@@ -5453,8 +5455,8 @@ __global__ void __launch_bounds__(256) k_moe_gu_pf2(const PfJob* __restrict__ jo
         const PfJob pj = jobs[job];
         const uint4* qp0 = pj.w.gq + (size_t)(2 * warp) * chunks * 32 + lane;
         const uint4* qp1 = pj.w.gq + (size_t)(2 * warp + 1) * chunks * 32 + lane;
-        const __half* sp0 = pj.w.gs + (size_t)(2 * warp) * groups * 16;
-        const __half* sp1 = pj.w.gs + (size_t)(2 * warp + 1) * groups * 16;
+        const __half* sp0 = static_cast<const __half*>(pj.w.gs) + (size_t)(2 * warp) * groups * 16;
+        const __half* sp1 = static_cast<const __half*>(pj.w.gs) + (size_t)(2 * warp + 1) * groups * 16;
         for (int t0 = 0; t0 < pj.n; t0 += TT) {
             const int m = min(TT, pj.n - t0), nt = (m + 7) >> 3;
             // staging: thread i -> token row i / 8, 16-byte piece i % 8 of the 64-column slice
@@ -5546,13 +5548,13 @@ __global__ void k_dbg_hash(const unsigned* __restrict__ p, size_t n, unsigned lo
     for (int o = 16; o > 0; o >>= 1) h += __shfl_xor_sync(0xffffffffu, h, o);
     if ((threadIdx.x & 31) == 0) atomicAdd(out, h);
 }
-template <int TT>
+template <int Bits, int TT>
 __global__ void __launch_bounds__(128) k_moe_dn_pf(const PfJob* __restrict__ jobs, const int* __restrict__ njobs,
                                                    const int* __restrict__ tl, const __half* __restrict__ act,
                                                    float* __restrict__ part, unsigned long long* __restrict__ ipart = nullptr) {
     // jobs of one expert are consecutive and share the token list: the first one (ng > 0) runs all its local groups
     // and adds the sum once per output (atomics / ng)
-    constexpr int NT = 4;
+    constexpr int NT = 4, NW = Bits / 2;  // one job = one 128-k group: 2 INT4 / 4 W8 weight uint4
     const int job = blockIdx.y;
     if (job >= *njobs) return;
     const int ngj = jobs[job].ng;
@@ -5582,29 +5584,64 @@ __global__ void __launch_bounds__(128) k_moe_dn_pf(const PfJob* __restrict__ job
 #pragma unroll
             for (int tt = 0; tt < TT; tt++) {
                 const int r = rb + tt;
-                const uint4* qp = pj.w.dq + (size_t)r * 2 * 32 + lane;
-                const uint4 w0 = __ldg(qp), w1 = __ldg(qp + 32);
-                const float sg = __half2float(pj.w.ds[r * 16 + g]) * kXhScale, sg8 = __half2float(pj.w.ds[r * 16 + g + 8]) * kXhScale;
+                const uint4* qp = pj.w.dq + (size_t)r * NW * 32 + lane;
+                uint4 w[NW];
 #pragma unroll
-                for (int c = 0; c < 2; c++) {
-                    const uint4 wc = c ? w1 : w0;
-                    uint32_t hacc[NT][2];
+                for (int q = 0; q < NW; q++) w[q] = __ldg(qp + (size_t)q * 32);
+                const float sg = moe_scale<Bits>(pj.w.ds, (size_t)r * 16 + g) * kXhScale,
+                            sg8 = moe_scale<Bits>(pj.w.ds, (size_t)r * 16 + g + 8) * kXhScale;
+                if constexpr (Bits == 4) {
 #pragma unroll
-                    for (int j = 0; j < NT; j++) hacc[j][0] = hacc[j][1] = 0u;
-                    const uint32_t words[4] = {wc.x, wc.y, wc.z, wc.w};
+                    for (int c = 0; c < 2; c++) {
+                        const uint4 wc = w[c];
+                        uint32_t hacc[NT][2];
 #pragma unroll
-                    for (int q = 0; q < 4; q++) {
-                        uint32_t a[4];
-                        xh_dequant(words[q], a);
+                        for (int j = 0; j < NT; j++) hacc[j][0] = hacc[j][1] = 0u;
+                        const uint32_t words[4] = {wc.x, wc.y, wc.z, wc.w};
 #pragma unroll
-                        for (int j = 0; j < NT; j++) {
-                            if (8 * j >= m) break;
-                            const uint4& bb = (q >> 1) ? b1[c][j] : b0[c][j];
-                            xh_mma(hacc[j], a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
+                        for (int q = 0; q < 4; q++) {
+                            uint32_t a[4];
+                            xh_dequant(words[q], a);
+#pragma unroll
+                            for (int j = 0; j < NT; j++) {
+                                if (8 * j >= m) break;
+                                const uint4& bb = (q >> 1) ? b1[c][j] : b0[c][j];
+                                xh_mma(hacc[j], a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
+                            }
                         }
-                    }
 #pragma unroll
-                    for (int j = 0; j < NT; j++) xh_flush(acc[tt][j], hacc[j], sg, sg8);
+                        for (int j = 0; j < NT; j++) xh_flush(acc[tt][j], hacc[j], sg, sg8);
+                    }
+                } else {
+                    // W8: two k32 sub-chunks per 64-k chunk, the group's eight steps in one fp32 MMA sum
+                    float cw[NT][4];
+#pragma unroll
+                    for (int j = 0; j < NT; j++) cw[j][0] = cw[j][1] = cw[j][2] = cw[j][3] = 0.f;
+#pragma unroll
+                    for (int c = 0; c < 2; c++)
+#pragma unroll
+                        for (int s = 0; s < 2; s++) {
+                            const uint4 wc = w[2 * c + s];
+                            const uint32_t words[4] = {wc.x, wc.y, wc.z, wc.w};
+#pragma unroll
+                            for (int q = 0; q < 2; q++) {
+                                uint32_t a[4];
+                                a_from_w8(words[2 * q], words[2 * q + 1], a);
+#pragma unroll
+                                for (int j = 0; j < NT; j++) {
+                                    if (8 * j >= m) break;
+                                    const uint4& bb = s ? b1[c][j] : b0[c][j];
+                                    mma16(cw[j], a, q ? bb.z : bb.x, q ? bb.w : bb.y);
+                                }
+                            }
+                        }
+#pragma unroll
+                    for (int j = 0; j < NT; j++) {
+                        acc[tt][j][0] = __fmaf_rn(cw[j][0], sg, acc[tt][j][0]);
+                        acc[tt][j][1] = __fmaf_rn(cw[j][1], sg, acc[tt][j][1]);
+                        acc[tt][j][2] = __fmaf_rn(cw[j][2], sg8, acc[tt][j][2]);
+                        acc[tt][j][3] = __fmaf_rn(cw[j][3], sg8, acc[tt][j][3]);
+                    }
                 }
             }
         }
@@ -5686,7 +5723,8 @@ __global__ void __launch_bounds__(128) k_moe_dn_slot(const PfJob* __restrict__ j
                 const int r = rb + tt;
                 const uint4* qp = pj.w.dq + (size_t)r * 2 * 32 + lane;
                 const uint4 w0 = __ldg(qp), w1 = __ldg(qp + 32);
-                const float sg = __half2float(pj.w.ds[r * 16 + g]) * kXhScale, sg8 = __half2float(pj.w.ds[r * 16 + g + 8]) * kXhScale;
+                const __half* ds = static_cast<const __half*>(pj.w.ds);  // INT4 reference kernel: fp16 scales
+                const float sg = __half2float(ds[r * 16 + g]) * kXhScale, sg8 = __half2float(ds[r * 16 + g + 8]) * kXhScale;
 #pragma unroll
                 for (int c = 0; c < 2; c++) {
                     const uint4 wc = c ? w1 : w0;
