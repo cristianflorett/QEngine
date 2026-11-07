@@ -11,9 +11,14 @@ import array
 import hashlib
 import asyncio
 import collections
+import faulthandler
 import json
 import os
 import re
+import shutil
+import signal
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -24,7 +29,12 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from engine import Engine
+from agents import Tracker
+from qe_env import env_float, env_int, env_str
+import loop_guard
+from engine import Engine, SequenceFault
+import engine_stats
+from steering import DEFAULT as STEER_DEFAULT, resolve_steering
 from grammar import GrammarError, Grammars, TokenLookup, schema_of
 from model_profile import Profile, drop_empty_turns, merge_leading_system
 
@@ -33,7 +43,43 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 # QE_STEP_PROF=1: per-step host timing of the single-sequence decode loop (ctypes step call, metrics,
 # feed = detokenize + parser hand-off, check_done, the rest of the loop iteration), one JSON line per
 # request to $QE_STEP_PROF_FILE (default step_prof.jsonl) with the prompt ids, plus a log summary
-STEP_PROF = os.environ.get("QE_STEP_PROF", "0") not in ("", "0")
+STEP_PROF = env_str("QE_STEP_PROF", "0") != "0"
+# forward progress (issue #3): the scheduler loop beats a heartbeat; no beat for QE_HANG_S seconds (an engine call that
+# never returns) -> Python + native stacks, the requests end with an error, exit 75 (docker / systemd restart it).
+# A start refused after admission (KV pool full) is requeued for up to QE_START_RETRY_S seconds before it fails.
+# A sequence that gets no token for QE_NO_PROGRESS_STEPS steps and QE_NO_PROGRESS_S seconds while not paused fails.
+HANG_S = env_float("QE_HANG_S", 180.0)
+START_RETRY_S = env_float("QE_START_RETRY_S", 60.0)
+NOPROG_STEPS = env_int("QE_NO_PROGRESS_STEPS", 64)
+NOPROG_S = env_float("QE_NO_PROGRESS_S", 10.0)
+
+
+def native_stacks():
+    """Native stacks of every thread of this process (gdb when installed, else /proc task states) to stdout."""
+    gdb = shutil.which("gdb")
+    if gdb:
+        try:  # Yama ptrace_scope 1: allow the child gdb to attach to its parent
+            import ctypes
+            ctypes.CDLL(None).prctl(0x59616D61, ctypes.c_ulong(-1 & 0xFFFFFFFFFFFFFFFF), 0, 0, 0)
+        except Exception:
+            pass
+        try:
+            r = subprocess.run([gdb, "-p", str(os.getpid()), "-batch", "-ex", "thread apply all bt"],
+                               capture_output=True, text=True, timeout=120)
+            print(r.stdout[-200000:], flush=True)
+            return
+        except Exception as ex:
+            print(f"[hang] gdb failed: {ex}", flush=True)
+    for t in sorted(os.listdir("/proc/self/task"), key=int):
+        def rd(f):
+            try:
+                with open(f"/proc/self/task/{t}/{f}") as h:
+                    return h.read().strip()
+            except OSError:
+                return "?"
+        stat = rd("stat")
+        print(f"[hang] task {t} {rd('comm')}: state {stat[stat.rfind(')') + 2:][:1]}, wchan {rd('wchan')}, "
+              f"syscall {rd('syscall')[:60]}", flush=True)
 _pc = time.perf_counter
 
 # ----------------------------------------------------------------------------- template
@@ -165,7 +211,7 @@ def agent_label(sys_txt, messages):
     return "chat" if not lines else "agent"
 
 
-DIAG_PATH = os.path.expanduser(os.environ.get("QE_DIAG_LOG", "~/.local/state/qengine/diag.log"))
+DIAG_PATH = os.path.expanduser(env_str("QE_DIAG_LOG", "~/.local/state/qengine/diag.log"))
 
 
 def diag(kind, msg):
@@ -208,6 +254,36 @@ def lcp_len(a, b):
         else:
             hi = m - 1
     return lo
+
+
+_TOOL_HEAD = {"type": 0, "function": 1, "name": 2, "description": 3, "parameters": 4}
+
+
+def _canon_json(x, head=False):
+    """x with every mapping's keys sorted (head: the stock tool keys first, in the order clients send them)."""
+    if isinstance(x, dict):
+        keys = sorted(x, key=(lambda k: (_TOOL_HEAD.get(k, 9), str(k))) if head else str)
+        return {k: _canon_json(x[k], head and k == "function") for k in keys}
+    if isinstance(x, list):
+        return [_canon_json(v) for v in x]
+    return x
+
+
+def canonical_tools(tools):
+    """The tools in a canonical form, so an equal tool set renders a byte-identical prompt whatever order the client
+    sends it in (clients such as omp re-inject MCP tools between turns; the tools block sits at the very start of the
+    prompt, so a reordering used to invalidate the whole prompt cache): sorted by function name (stable: equal names
+    keep their order), every key of each tool's JSON sorted (the head keys type / function / name / description /
+    parameters keep the stock order). Tool-call parsing looks tools up by name, so it does not depend on the order."""
+    if not tools or not isinstance(tools, list):
+        return tools
+
+    def name(t):
+        f = t.get("function", t) if isinstance(t, dict) else None
+        n = f.get("name") if isinstance(f, dict) else None
+        return n if isinstance(n, str) else ""
+
+    return [_canon_json(t, head=True) for t in sorted(tools, key=name)]
 
 
 def parse_tool_calls(text, tools):
@@ -281,6 +357,135 @@ class Ids(list):
     mm = None
     label = ""
     img = (0, 0)
+    agent = None  # agents.Info: main-thread detection of the request (prio, tracker feedback)
+
+
+class Admission:
+    """Which queued request the scheduler starts next (engine thread; called under gen.cv)."""
+
+    def __init__(self, gen):
+        self.g, self.e, a = gen, gen.engine, gen.args
+        self.aging, self.pre_min, self.pre_max = a.prefill_aging, a.preempt_min, a.preempt_max
+        self.main_bonus = getattr(a, "main_bonus", 0)
+        self.backfill_wait = getattr(a, "backfill_wait", 0)
+        self.k = a.mtp_k
+        self.last_note = 0.0
+        # several prompts in one prefill batch (Flash-Next): every admitted text prompt joins the next batches
+        self.multi = gen.engine.can_prefill_multi() if hasattr(gen.engine, "can_prefill_multi") else False
+        # passes bound by the PCIe copies of the host-backed experts (2 cards): the large batch also while requests wait
+        self.pass_bound = self.multi and gen.engine.prefill_pass_bound()
+        if self.multi:
+            print(f"[sched] several queued prompts share prefill batches"
+                  f"{' (passes bound by host-backed expert copies: large batches also while requests wait)' if self.pass_bound else ''}",
+                  flush=True)
+
+    def note(self, msg):  # scheduler notes that would repeat every loop: at most one per second
+        if time.time() - self.last_note > 1.0:
+            self.last_note = time.time()
+            print(msg, flush=True)
+
+    def estimate(self, now):
+        # prefill cost of the queued requests: prompt tokens minus what the caches hold
+        # (engine probe, no side effects; refreshed at most twice a second)
+        e = self.e
+        for j in self.g.queue:
+            if j.est is None or now - j.t_est > 0.5:
+                e.set_steering(*j.p.get("steering_sel", STEER_DEFAULT))  # (cached states are keyed by it)
+                j.est = len(j.ids) - e.probe_cached(j.ids)
+                j.t_est = now
+
+    def pick_next(self, now, prefills):
+        """The queued requests that may be prefilled next, best first (empty: keep waiting): the
+        least left to compute, aged so that nothing starves (every second of waiting is worth
+        `aging` tokens), the main agent thread ahead by `main_bonus` tokens (it waits for nobody
+        else; a subagent overtakes it only after waiting main_bonus / aging seconds). While a long
+        prompt is in progress only a request with at most preempt_max tokens left may cut in (and
+        one at a time), or a main-thread request of any size on a long prompt that is not main."""
+        q = self.g.queue
+        if not q:
+            return []
+        self.estimate(now)
+        order = sorted(range(len(q)), key=lambda i: q[i].est - (now - q[i].t_enq) * self.aging
+                       - (self.main_bonus if q[i].prio >= 2 else 0))
+        if not prefills:
+            return order
+        join = []
+        if self.multi and len(prefills) < MULTI_MAX:
+            # text prompts join the shared batches of the ones in flight while all of them fit one batch (a long prompt
+            # gains nothing from sharing and admitting it early only claims its KV region ahead); else the cut-in rule
+            cap = self.join_cap()
+            left = sum(len(j.ids) - max(0, self.e.prefill_pos(j.slot)) for j in prefills)
+            join = [i for i in order if not getattr(q[i].ids, "mm", None) and left + q[i].est <= cap]
+            if join:
+                return join
+        if self.pre_max <= 0 or (len(prefills) >= 2 and not self.multi):
+            return []
+        left_of = lambda j: len(j.ids) - max(0, self.e.prefill_pos(j.slot))
+        long_ = max(prefills, key=left_of)
+        pos = max(0, self.e.prefill_pos(long_.slot))
+        if len(long_.ids) - pos < self.pre_min:
+            return []
+        cuts = [j for j in prefills if j is not long_]
+        if cuts:
+            # a cut-in round (shared batches): more short requests join it while any of its cut-ins is in flight, up to
+            # one batch of prompt tokens per round in all (before: one cut-in at a time, the rest of a burst waited
+            # preempt_min tokens of the long prompt each). The long prompt still advances preempt_min tokens between
+            # rounds, so it keeps a bounded share and finishes in bounded time however many requests keep arriving
+            if len(prefills) >= MULTI_MAX:
+                return []
+            room = self.join_cap() - long_.round_tok
+            return [i for i in order if not getattr(q[i].ids, "mm", None) and q[i].est <= min(self.pre_max, room)]
+        # fairness: between cut-in rounds the long prompt advances preempt_min tokens per join-cap batch of cut-in tokens
+        # in the last round (a full round: preempt_min; a lone 600-token cut-in: ~1K), so cut-ins take at most
+        # join_cap / (join_cap + preempt_min) of the prompt rows (~36 % with the defaults) and the long one finishes
+        if long_.cut_at is not None and pos - long_.cut_at < min(self.pre_min, long_.round_tok * self.pre_min / self.join_cap()):
+            return []
+        return [i for i in order if not getattr(q[i].ids, "mm", None) and
+                (q[i].est <= self.pre_max or (q[i].prio >= 2 and long_.prio < 2))]
+
+    def join_cap(self):  # prompt rows in flight that still share one prefill batch (the idle batch + a tail chunk)
+        return max(self.g.args.prefill_chunk, self.g.args.prefill_chunk_idle) + 512
+
+    def batch_order(self, now, prefills):
+        """Prompts in flight in the order they get rows of a shared prefill batch: least left first, aged, main thread
+        ahead (as pick_next); a long prompt gets what is left of the batch. Prompts that end within one batch (cut-ins)
+        always come before longer ones: aged by its wait in the queue, a long prompt in progress for ~45 s sorted ahead
+        of a cut-in, took the whole batch and the cut-in waited for all of it (KV in RAM, t8 + 262K: TTFT p50 58 s)."""
+        cap = self.join_cap()
+        def key(j):
+            left = len(j.ids) - max(0, self.e.prefill_pos(j.slot))
+            return (left > cap, left - (now - j.t_enq) * self.aging - (self.main_bonus if j.prio >= 2 else 0))
+        return sorted(prefills, key=key)
+
+    def admit_next(self, now, prefills):
+        """Index of the queued request to start now, or None. The best candidate that fits the pool
+        goes; one that does not fit lets the next ones that fit start before it (backfill) until it
+        has waited backfill_wait seconds: then only a request of a higher prio may still pass it.
+        A main-thread request that does not fit pauses decoding sequences worth less (never a
+        prefill, never another main thread) when that makes it fit."""
+        g, e = self.g, self.e
+        blocked = None
+        for i in self.pick_next(now, prefills):
+            j = g.queue[i]
+            if blocked is not None and now - blocked.t_enq > self.backfill_wait and j.prio <= blocked.prio:
+                continue  # starvation guard: nothing of the same or a lower class passes it any more
+            need = len(j.ids) + self.k + 2
+            if e.can_admit(need):
+                if blocked is not None:
+                    g.sched["backfills"] += 1
+                    self.note(f"[sched] backfill: {need} tokens start while {len(blocked.ids)} tokens "
+                              f"(waiting {now - blocked.t_enq:.1f} s) do not fit")
+                return i
+            if j.prio >= 2 and e.pause_for(need, j.prio):
+                g.sched["main_pauses"] += 1
+                g.cur_slot = -1  # a paused slot may have been the current single sequence
+                print(f"[sched] main thread ({need} tokens): paused lower-prio sequences to admit it", flush=True)
+                return i
+            if blocked is None:
+                blocked = j
+        if blocked is not None:
+            self.note(f"[sched] no room for {len(blocked.ids) + self.k + 2} tokens next to the running sequences")
+        return None
 
 
 class Generator:
@@ -297,6 +502,14 @@ class Generator:
         self.gen_turns = collections.OrderedDict()  # see remember_turn
         self.im_start = self.tok.token_to_id("<|im_start|>")
         self.im_end_nl = self.tok.encode("<|im_end|>\n", add_special_tokens=False).ids
+        # loop guard (server/loop_guard.py): the repeated reply's tokens seed the penalty, without special tokens
+        # (ids from <|endoftext|> on) and whitespace-only pieces
+        self.asst_ids = self.tok.encode("assistant\n", add_special_tokens=False).ids
+        self.im_end = self.tok.token_to_id("<|im_end|>")
+        self.special_min = self.tok.token_to_id("<|endoftext|>") or 1 << 30
+        wsch = set("ĠĊĉčĀ \t\n")  # byte-level BPE spellings of whitespace
+        self.ws_ids = {i for t, i in self.tok.get_vocab().items() if i < self.special_min and t and set(t) <= wsch}
+        self.guards = {"triggers": 0, "recent": []}  # /api/stats loop_guard
         self.seg_lock = threading.Lock()
         # end of turn: generation_config.json eos_token_id ([<|im_end|>, <|endoftext|>] for both
         # models) plus those two tokens by name
@@ -320,6 +533,7 @@ class Generator:
         self.engine = Engine(args.model, args.devices, args.max_ctx, getattr(args, "split", "") or "",
                              lib_path=getattr(args, "engine_lib", None) or None,
                              vocab=prof.vocab_size)
+        self.dstats = engine_stats.DraftStats(self.engine)  # per-slot draft counters (qe_draft_stats)
         if not self.engine.has("stops"):  # no undo of the steps past a stop sequence
             global STOP_ROLLBACK
             STOP_ROLLBACK = 0
@@ -334,24 +548,80 @@ class Generator:
         from metrics import Metrics
         stats = os.path.expanduser(args.stats_file)
         self.metrics = Metrics(stats, args.served_name)
+        # main agent thread detection (server/agents.py) and the scheduler's counters, both in /api/stats
+        self.agents = Tracker(override=getattr(args, "main_agent_re", None))
+        self.sched = {"main_pauses": 0, "main_cutins": 0, "backfills": 0}
+        snap = self.metrics.snapshot
+        self.metrics.snapshot = lambda: dict(snap(), agents=self.agents.stats(), sched=dict(self.sched),
+                                             loop_guard=self.guard_stats())
         if args.metrics_port:
             self.metrics.serve(args.metrics_host, args.metrics_port)
-        if os.environ.get("QE_WARMUP", "1") != "0":  # pre-build decode graphs (no first-use stalls)
+        if env_str("QE_WARMUP", "1") != "0":  # pre-build decode graphs (no first-use stalls)
             # sampling mode: requests normally carry a temperature (Claude Code does), and the
             # server default is 0.6
             print(f"graph warm-up: {self.engine.warmup(greedy=args.temperature <= 0):.1f}s", flush=True)
         self.engine.set_concurrent(True)
         self.cv = threading.Condition()
         self.queue = []
+        self.stopping = False  # SIGTERM / SIGINT: requests end with an error event (stop_requests)
         self.ctrl = []  # (fn, done event) run by the scheduler thread when nothing is generating
+        self.n_faults = 0  # engine NaN guard faults seen (faults())
         self.cur_slot = -1
         self.dirty = False  # slots changed since the last persist
+        self.hb, self.hb_what = time.time(), "start"  # scheduler heartbeat (_hang_monitor)
+        self.jobs_ref = ([], [])  # the scheduler's (active, prefills), for the hang monitor
+        self.retry_q = []  # (time, job): starts refused after admission, back to the queue at that time
+        self.starting = None  # the job inside begin_start (hang monitor)
         threading.Thread(target=self._loop, daemon=True).start()
+        if HANG_S > 0:
+            threading.Thread(target=self._hang_monitor, daemon=True).start()
 
-    def prompt(self, messages, tools, kw):
+    def beat(self, what):
+        self.hb, self.hb_what = time.time(), what
+
+    def _hang_monitor(self):
+        """No scheduler heartbeat for HANG_S seconds: an engine call does not return (a worker stuck in the driver, a
+        stalled GPU). Dump the Python and native stacks and the GPUs' state, end the requests with an error and exit
+        (75) so the server is restarted, instead of hanging silently (issue #3)."""
+        while True:
+            time.sleep(2.0)
+            age = time.time() - self.hb
+            if age < HANG_S or self.stopping:
+                continue
+            print(f"[hang] the scheduler has not advanced for {age:.0f} s (QE_HANG_S {HANG_S:.0f}); last: {self.hb_what}. "
+                  f"Python and native stacks follow, then the requests end with an error and the server exits (75).",
+                  flush=True)
+            faulthandler.dump_traceback(all_threads=True)
+            native_stacks()
+            try:
+                r = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used,memory.total,utilization.gpu,pstate",
+                                    "--format=csv,noheader"], capture_output=True, text=True, timeout=20)
+                print(f"[hang] nvidia-smi: {r.stdout.strip()}", flush=True)
+            except Exception:
+                pass
+            ex = SequenceFault(f"engine hang: no progress for {age:.0f} s (last: {self.hb_what}); the server restarts")
+            active, prefills = self.jobs_ref
+            for j in list(active) + list(prefills) + list(self.queue) + [x for _, x in self.retry_q] + \
+                    ([self.starting] if self.starting is not None else []):
+                if not j.finished:  # no engine call (the engine is the stuck part)
+                    j.error, j.finished = ex, True
+                    j.done.set()
+            time.sleep(3.0)  # the error events reach the clients
+            os._exit(75)
+
+    def prompt(self, messages, tools, kw, meta=None, track=False, guard_on=True):
         """Returns (ids, affinity): affinity = hash of the system prompt, so the main agent and
         each kind of subagent keep returning to their own sequence slot. ids.hint = position of
-        the first user turn (end of the system part)."""
+        the first user turn (end of the system part). track: a generation request (not a token
+        count): the main-thread tracker sees it (meta: the request's metadata, its session id)."""
+        info = None
+        if track:
+            sys0 = "".join(str(m.get("content")) for m in messages[:1] if m.get("role") == "system")
+            aff0 = int.from_bytes(hashlib.blake2b(sys0.encode(), digest_size=8).digest(), "little")
+            try:
+                info = self.agents.observe(messages, tools, meta, aff0)
+            except Exception as ex:  # monitoring / priority only: never fail a request for it
+                print(f"agents: {ex!r}", flush=True)
         images = []
         for m in messages:  # image parts in prompt order -> placeholders (+ their sources)
             c = m.get("content")
@@ -367,29 +637,77 @@ class Generator:
                 else:
                     parts.append({"type": "text", "text": "[image omitted: this server runs without vision]"})
             m["content"] = parts
+        guard = self.loop_check(messages, info) if track and guard_on else None
+        if guard and self.args.loop_guard_note:  # the repeated call's result tells the model it is looping
+            messages, guard["note"] = loop_guard.add_note(messages, guard["turns"])
         messages = self.clean_history(messages)
+        if getattr(self.args, "sort_tools", 1):
+            tools = canonical_tools(tools)
         text = self.tmpl.render(messages, tools, **kw)
         sys_txt = "".join(str(m.get("content")) for m in messages[:1] if m.get("role") == "system")
-        label = agent_label(sys_txt, messages)
+        label = "main agent" if info is not None and info.main else agent_label(sys_txt, messages)
         affinity = int.from_bytes(hashlib.blake2b(sys_txt.encode(), digest_size=8).digest(), "little")
-        if os.environ.get("QE_DUMP_PROMPTS"):
-            d = os.environ["QE_DUMP_PROMPTS"]
+        if env_str("QE_DUMP_PROMPTS"):
+            d = env_str("QE_DUMP_PROMPTS")
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, f"{time.time():.3f}.txt"), "w") as f:
                 f.write(text)
         ids = self.encode(text)
-        ids.label = label
+        ids.label, ids.agent, ids.guard = label, info, guard
         if images:
             from vision import load_image_bytes
             t0 = time.time()
-            with self.vision_lock:
-                exp, emb, rope3, delta = self.vision.expand(list(ids), [load_image_bytes(s) for s in images])
+            try:
+                raw = [load_image_bytes(s) for s in images]
+                with self.vision_lock:
+                    exp, emb, rope3, delta = self.vision.expand(list(ids), raw)
+            except InputError:
+                raise
+            except Exception as ex:  # undecodable base64 / not an image / URL not reachable / placeholder mismatch
+                raise InputError(f"image input: {ex}") from ex
             hint = ids.hint
             ids = Ids(exp)
-            ids.hint, ids.mm, ids.label = hint, (emb, rope3, delta), label
+            ids.hint, ids.mm, ids.label, ids.agent, ids.guard = hint, (emb, rope3, delta), label, info, guard
             ids.img = (len(images), emb.shape[0])
             print(f"{len(images)} image(s): {emb.shape[0]} tokens, encoded in {time.time() - t0:.2f}s", flush=True)
         return ids, affinity
+
+    def loop_check(self, messages, info):
+        """Cross-turn loop guard (server/loop_guard.py): None, or the guard of this request's turn."""
+        a = self.args
+        if getattr(a, "loop_guard_turns", 0) <= 0:
+            return None
+        try:
+            k = loop_guard.streak(messages)
+        except Exception as ex:  # a guard must never fail a request
+            print(f"loop guard: {ex!r}", flush=True)
+            return None
+        if k < a.loop_guard_turns:
+            return None
+        pres = a.loop_guard_penalty if k < 2 * a.loop_guard_turns else max(a.loop_guard_penalty, 2.0)
+        conv = getattr(getattr(info, "conv", None), "id", None)
+        sess = getattr(getattr(info, "session", None), "key", "") or ""
+        return {"turns": k, "presence": pres, "conv": conv, "session": sess[2:10],
+                "main": bool(getattr(info, "main", False))}
+
+    def guard_note(self, guard):
+        """A guarded turn starts: warning line, diag log, /api/stats (qetop)."""
+        ev = {"t": time.time(), "turns": guard["turns"], "conversation": guard["conv"], "session": guard["session"],
+              "main": guard["main"], "presence": guard["presence"]}
+        with self.seg_lock:
+            self.guards["triggers"] += 1
+            self.guards["recent"] = (self.guards["recent"] + [ev])[-8:]
+        print(f"WARNING loop guard: conversation {guard['conv']} (session {guard['session'] or '-'}) repeated the "
+              f"same turn {guard['turns']} times: next turn with presence penalty {guard['presence']:.2f} on the "
+              f"repeated reply ({guard.get('seed', 0)} tokens), lookup drafts off"
+              f"{', note appended to the tool result' if guard.get('note') else ''}", flush=True)
+        diag("LOOP_GUARD", f"conversation {guard['conv']} session {guard['session']} turns {guard['turns']} "
+             f"presence {guard['presence']:.2f} note {int(bool(guard.get('note')))}")
+
+    def guard_stats(self):
+        with self.seg_lock:
+            return {"turns": getattr(self.args, "loop_guard_turns", 0), "triggers": self.guards["triggers"],
+                    "recent": list(self.guards["recent"])}
 
     def clean_history(self, messages):
         """Model-specific history fixes before the template (--merge-system, --drop-empty-turns)."""
@@ -501,8 +819,29 @@ class Generator:
                 return i
         return 0
 
+    def too_long(self, ids):
+        """The error message when the prompt does not fit the largest context slot (checked before a stream starts:
+        Anthropic clients compact the conversation on a 400 'prompt is too long'), else None."""
+        cap = max(self.engine.slots) - self.args.mtp_k - 2
+        return f"prompt is too long: {len(ids)} tokens > {cap} maximum" if len(ids) > cap else None
+
+    def stop_requests(self):
+        """Shutdown (SIGTERM / SIGINT, before uvicorn waits for the open streams): queued requests fail now, prompts
+        being prefilled at the scheduler's next pass, generating ones at their next step; each ends with an error
+        event, so the server exits instead of waiting for them (docker stop without SIGKILL)."""
+        with self.cv:
+            self.stopping = True
+            q, self.queue = self.queue, []
+            for j in q:
+                j.fail(SequenceFault("server is shutting down"))
+            self.cv.notify()
+        if q:
+            print(f"shutdown: {len(q)} queued requests ended", flush=True)
+
     def run(self, ids, p, on_text, cancelled, affinity=0):
         """Blocking generation; calls on_text(str) for new text. Returns stats dict."""
+        if self.stopping:
+            raise SequenceFault("server is shutting down")
         if len(ids) + self.args.mtp_k + 2 > max(self.engine.slots):
             raise ValueError(f"prompt has {len(ids)} tokens; the largest context slot holds "
                              f"{max(self.engine.slots)}")
@@ -515,9 +854,51 @@ class Generator:
         job.done.wait()
         if job.error:
             raise job.error
+        if getattr(job, "shut", False):
+            raise SequenceFault("server is shutting down: the reply was cut")
         return job.stats
 
     # ------------------------------------------------------------ scheduler (engine thread)
+    def faults(self, jobs):
+        """The engine's NaN guard failed sequences (non-finite values): those requests end with an error, the
+        others go on. True when one of `jobs` failed."""
+        n = self.engine.fault_count()
+        if n == self.n_faults:
+            return False
+        self.n_faults = n
+        hit = False
+        for j in jobs:
+            msg = None if j.finished else self.engine.slot_fault(j.slot)
+            if msg:
+                print(f"engine fault: request on slot {j.slot} ({len(j.ids)} prompt tokens, {getattr(j, 'n', 0)} "
+                      f"generated) failed: {msg}", flush=True)
+                j.fail(SequenceFault(msg))
+                hit = True
+        return hit
+
+    def no_progress(self, j, n):
+        """A sequence that gets no token for NOPROG_STEPS steps and NOPROG_S seconds while it is not paused fails
+        with an error (and the pool state is logged) instead of looping silently (issue #3 D2)."""
+        if n or j.finished:
+            j.empty_n, j.t_tok = 0, time.time()
+            return
+        j.empty_n = getattr(j, "empty_n", 0) + 1
+        t_tok = getattr(j, "t_tok", None) or time.time()
+        j.t_tok = t_tok
+        if j.empty_n < NOPROG_STEPS or time.time() - t_tok < NOPROG_S:
+            return
+        try:
+            pi = self.engine.pool_info()
+            if pi["slots"][j.slot]["paused"]:
+                j.empty_n = 0
+                return
+        except Exception:
+            pi = None
+        print(f"engine error: no progress on slot {j.slot} ({len(j.ids)} prompt tokens, {getattr(j, 'n', 0)} generated): "
+              f"{j.empty_n} steps without a token in {time.time() - t_tok:.0f} s; pool: {json.dumps(pi)[:2000]}", flush=True)
+        j.fail(SequenceFault("engine error: no progress (no token for "
+                             f"{j.empty_n} steps); see the server log"))
+
     def run_on_engine(self, fn):
         """Run fn() on the scheduler thread between requests and wait for it."""
         ev = threading.Event()
@@ -536,54 +917,32 @@ class Generator:
         # completion between its chunks (see pick_next)
         prefills = []
         decode_until = 0.0  # while another prompt is prefilled, decode steps run until this time
-        aging = self.args.prefill_aging
         bg_done = True  # idle archiving has nothing left (reset whenever a request finishes)
         pre_min, pre_max = self.args.preempt_min, self.args.preempt_max
+        burst_wait = max(0.0, getattr(self.args, "burst_wait", 5.0)) / 1000.0
 
-        def estimate(now):
-            # prefill cost of the queued requests: prompt tokens minus what the caches hold
-            # (engine probe, no side effects; refreshed at most twice a second)
-            for j in self.queue:
-                if j.est is None or now - j.t_est > 0.5:
-                    j.est = len(j.ids) - e.probe_cached(j.ids)
-                    j.t_est = now
+        adm = Admission(self)
 
-        def pick_next(now):
-            """The queued request to prefill next (None: keep waiting): the one with the least
-            left to compute, aged so that nothing starves (every second of waiting is worth
-            `aging` tokens); while a long prompt is in progress only a request with at most
-            preempt_max tokens left may cut in (and one at a time)."""
-            if not self.queue:
-                return None
-            estimate(now)
-            order = sorted(range(len(self.queue)),
-                           key=lambda i: self.queue[i].est - (now - self.queue[i].t_enq) * aging)
-            if not prefills:
-                return order[0]
-            if len(prefills) >= 2 or pre_max <= 0:
-                return None
-            long_ = prefills[-1]
-            pos = max(0, e.prefill_pos(long_.slot))
-            if len(long_.ids) - pos < pre_min:
-                return None
-            # fairness: the long prompt advances at least preempt_min tokens between cut-ins
-            if long_.cut_at is not None and pos - long_.cut_at < pre_min:
-                return None
-            for i in order:
-                j = self.queue[i]
-                if j.est <= pre_max and not getattr(j.ids, "mm", None):
-                    long_.cut_at = pos
-                    print(f"[sched] {j.est} tokens to prefill cut in on {len(long_.ids)} at {pos}", flush=True)
-                    return i
-            return None
-
-        trace = open(os.environ["QE_SCHED_TRACE"], "w", buffering=1) if os.environ.get("QE_SCHED_TRACE") else None
+        trace = open(env_str("QE_SCHED_TRACE"), "w", buffering=1) if env_str("QE_SCHED_TRACE") else None
         prof_last = 0.0  # QE_STEP_PROF: return time of the last single step (0: none to chain from)
 
         def tr(kind, t0, n=0, toks=0):  # scheduler trace (QE_SCHED_TRACE=file): one JSON line per event
             if trace:
                 trace.write(json.dumps([kind, round(t0, 6), round(time.time() - t0, 6), n, toks]) + "\n")
+        last_mg = 0.0
         while True:
+            self.beat("scheduler loop")
+            self.jobs_ref = (active, prefills)
+            if self.retry_q and self.retry_q[0][0] <= time.time():  # refused starts back to the queue (in order)
+                with self.cv:
+                    while self.retry_q and self.retry_q[0][0] <= time.time():
+                        self.queue.append(self.retry_q.pop(0)[1])
+            if time.time() - last_mg > 1.0:  # host memory pressure: the archive gives memory back (engine)
+                last_mg = time.time()
+                try:
+                    e.mem_guard()
+                except Exception:
+                    pass
             if not active or time.time() - last_snap > 0.5:  # monitoring: KV pool / archives
                 try:
                     self.metrics.engine_snapshot(e.pool_info())
@@ -593,6 +952,10 @@ class Generator:
             ctrl = []
             with self.cv:
                 while not self.queue and not active and not self.ctrl and not prefills:
+                    self.beat("idle")
+                    if self.retry_q:  # a refused start waits for its retry time
+                        self.cv.wait(max(0.0, min(0.05, self.retry_q[0][0] - time.time())))
+                        break
                     # idle: archive the idle conversations to host memory piece by piece (~64 MB
                     # per GPU per call, a few ms each), so that evicting them later for another
                     # prompt costs nothing on its path; then wait for work
@@ -610,8 +973,16 @@ class Generator:
                             if not self.queue and not self.ctrl:
                                 self.ctrl.append((e.persist, None))
                                 self.dirty = False
-                    else:
-                        self.cv.wait()
+                    elif not self.cv.wait(1.0) and time.time() - last_mg > 1.0:
+                        # idle: the host memory check still runs (another process may grow meanwhile)
+                        last_mg = time.time()
+                        self.cv.release()
+                        try:
+                            e.mem_guard()
+                        except Exception:
+                            pass
+                        finally:
+                            self.cv.acquire()
                 if not active and not prefills:
                     ctrl, self.ctrl = self.ctrl, []
             for fn, ev in ctrl:
@@ -624,32 +995,85 @@ class Generator:
                 finally:
                     if ev:
                         ev.set()
-            with self.cv:
-                if not self.queue and not active and not prefills:
-                    continue
-                # admit the next request (shortest remaining prefill first, aged) while a
-                # sequence slot is free and the pool has room for it
-                admit = None
-                i = pick_next(time.time())
-                if i is not None:
-                    need = len(self.queue[i].ids) + self.args.mtp_k + 2
-                    if e.can_admit(need):
+            while True:  # several prompts in one batch: every request that can join is admitted before the next batch
+                with self.cv:
+                    if not self.queue and not active and not prefills:
+                        break
+                    if burst_wait > 0 and self.queue and not active and not prefills:
+                        # idle server, a request arrived: wait until no new one has come for burst_wait (at most 30 ms),
+                        # so a burst shares the first prefill batch. Without it the first request of an 8-request burst
+                        # was often prefilled alone and the rest queued behind it (1 + 4 + 3 batches, TTFT p90 2.2 vs 0.8 s)
+                        t_cap = time.time() + 0.03
+                        while True:
+                            rest = min(max(j.t_enq for j in self.queue) + burst_wait, t_cap) - time.time()
+                            if rest <= 0:
+                                break
+                            self.cv.wait(rest)
+                    # admit the next request (shortest remaining prefill first, aged) while a
+                    # sequence slot is free and the pool has room for it
+                    admit = None
+                    i = adm.admit_next(time.time(), prefills)
+                    if i is not None:
                         admit = self.queue.pop(i)
-                    elif prefills:
-                        print(f"[sched] no room for {need} tokens next to the running sequences", flush=True)
-            if admit is not None:
+                        long_ = max(prefills, key=lambda j: len(j.ids) - max(0, e.prefill_pos(j.slot))) if prefills else None
+                        if long_ is not None and (not adm.multi or len(long_.ids) - max(0, e.prefill_pos(long_.slot)) +
+                                                  admit.est > adm.join_cap()):  # a cut-in on the long prompt in progress
+                            if not any(j is not long_ for j in prefills):
+                                long_.round_tok = 0  # a new cut-in round
+                            long_.round_tok += admit.est
+                            long_.cut_at = max(0, e.prefill_pos(long_.slot))
+                            if admit.prio >= 2 and long_.prio < 2 and admit.est > pre_max:
+                                self.sched["main_cutins"] += 1
+                            print(f"[sched] {admit.est} tokens to prefill cut in on {len(long_.ids)} at "
+                                  f"{long_.cut_at}{' (main thread)' if admit.prio >= 2 else ''}", flush=True)
+                if admit is None:
+                    break
                 self.dirty = True
                 prof_last = 0.0  # QE_STEP_PROF: no gap across a prefill
                 try:
                     tb = time.time()
+                    self.beat("start")
+                    self.starting = admit  # (the hang monitor fails it too: out of the queue, not in prefills yet)
                     admit.begin_start()
+                    self.starting = None
+                    # the engine is bound to the new prompt's slot now: the next single step must resume its own
+                    # sequence first (without this, a step in a --prefill-share window decoded the slot of the prompt
+                    # just admitted, and the running request streamed another conversation's tokens)
+                    self.cur_slot = -1
                     tr("begin_start", tb, len(admit.ids))
                     prefills.append(admit)
                 except Exception as ex:
                     # a refused prompt ("KV pool full") may have switched the engine's current
                     # slot: the next single-sequence step must resume its own slot first
                     self.cur_slot = -1
-                    admit.fail(ex)
+                    self.starting = None
+                    # admitted (can_admit said yes) but the start found no room, e.g. a donor conversation that is
+                    # generating cannot be shared in place: wait for the running sequences instead of failing at once
+                    t_ref = getattr(admit, "t_refused", None) or time.time()
+                    if "KV pool full" in str(ex) and time.time() - t_ref < START_RETRY_S and not self.stopping:
+                        admit.t_refused = t_ref
+                        admit.n_refused = getattr(admit, "n_refused", 0) + 1
+                        admit.slot = -1
+                        if admit.n_refused == 1 or admit.n_refused % 20 == 0:
+                            try:
+                                pi = e.pool_info()
+                                busy = sum(1 for x in pi["slots"] if x["active"])
+                                note = f"{busy} active slots, {pi['events']['evict']} evictions, {pi['paused']} paused"
+                            except Exception:
+                                note = "pool info unavailable"
+                            print(f"[sched] start of {len(admit.ids)} tokens refused after admission (KV pool full; "
+                                  f"{note}): requeued, try {admit.n_refused}", flush=True)
+                        self.retry_q.append((time.time() + 0.25, admit))
+                    else:
+                        admit.fail(ex)
+                if not adm.multi:
+                    break
+            if self.stopping and prefills:  # shutdown: prompts being prefilled end now (stop_requests)
+                for j in prefills:
+                    j.fail(SequenceFault("server is shutting down"))
+                prefills = []
+            if not self.queue and not active and not prefills:
+                continue
             e.set_lookahead(not prefills)  # no step queued ahead of a prefill chunk
             if prefills:
                 # prompt chunks interleaved with decode steps of the running sequences: small
@@ -660,26 +1084,58 @@ class Generator:
                 # chunks the queue is checked, so a short request can cut in even when nothing
                 # decodes; the decoders' share of the time only applies while they run
                 budget = self.args.prefill_chunk if self.args.prefill_chunk > 0 else 1 << 30
+                # adaptive chunk: no other slot decoding or waiting -> the larger idle chunk (Flash-Next: its
+                # 4096-row batch); decided per chunk, so a request that arrives meanwhile gets 2048 again
+                idle = self.args.prefill_chunk_idle
+                # the larger idle batch when nothing decodes: one prompt and nothing waiting, or several sharing it; on
+                # 2 cards (pass_bound: a pass costs ~0.6 s of PCIe expert copies whatever its rows) also while requests
+                # wait (8 x 16K burst 3.0K -> 4.4K tok/s; 3 cards: no gain)
+                if idle > budget and not busy and ((len(prefills) == 1 and not self.queue) or
+                                                   (adm.multi and (len(prefills) >= 2 or adm.pass_bound))):
+                    budget = idle
                 share = self.args.prefill_share if busy and self.args.prefill_chunk > 0 else 0.0
                 try:
+                    finished = []
                     if busy and time.time() < decode_until:  # the decoders' share of the GPU time
-                        done = False
+                        pass
                     else:
                         tc = time.time()
-                        done = e.prefill_more(budget, cur.slot)
-                        tr("prefill", tc, len(cur.ids))
-                        self.cur_slot = cur.slot
+                        ready = None
+                        self.beat("prefill")
+                        if adm.multi and len(prefills) >= 2:  # one batch over the prompts in flight
+                            order = adm.batch_order(tc, prefills)
+                            ready = e.prefill_multi([j.slot for j in order], budget)
+                            if ready is not None:
+                                tr("prefill_multi", tc, len(order))
+                                finished = [j for j in order if j.slot in ready]
+                                self.sched["multi_batches"] = self.sched.get("multi_batches", 0) + 1
+                            else:
+                                cur = order[0]  # no shared batch (layout, image rows ...): the first one alone
+                        if ready is None:
+                            done = e.prefill_more(budget, cur.slot)
+                            tr("prefill", tc, len(cur.ids))
+                            self.cur_slot = cur.slot
+                            if done:
+                                finished = [cur]
                         tc = time.time() - tc
                         decode_until = time.time() + (tc * share / (1 - share) if 0 < share < 1 else 0)
-                    if done:
+                    for cur in finished:
                         tf = time.time()
-                        cur.finish_start()
-                        tr("finish_start", tf)
-                        active.append(cur)
+                        try:
+                            cur.finish_start()
+                            tr("finish_start", tf)
+                            active.append(cur)
+                        except Exception as ex:
+                            # the engine may be bound to this slot now (start_finish binds it before it fails or
+                            # before a later call raises): the next single step must resume its own sequence
+                            self.cur_slot = -1
+                            cur.fail(ex)
                         prefills.remove(cur)
                 except Exception as ex:
-                    cur.fail(ex)
-                    prefills.remove(cur)
+                    self.cur_slot = -1  # (as above: the engine's bound slot is unknown after a failed prefill)
+                    for j in list(prefills) if adm.multi and len(prefills) >= 2 else [cur]:
+                        j.fail(ex)
+                        prefills.remove(j)
             n_active = len(active)
             active = [j for j in active if not j.check_done()]
             if len(active) < n_active:
@@ -700,16 +1156,22 @@ class Generator:
                         e.resume(j.slot)
                         self.cur_slot = j.slot
                     ts = time.time()
+                    self.beat("step")
                     if STEP_PROF:
                         p0 = _pc()
                     toks = e.step()
+                    if not toks:  # no token (paused, refused by the engine's slot check ...): resume explicitly next time
+                        self.cur_slot = -1
                     if STEP_PROF:
                         p1 = _pc()
                     tr("step", ts, 1, len(toks))
                     self.metrics.step(active, [len(toks)], time.time() - ts)
                     if STEP_PROF:
                         p2 = _pc()
+                    if self.faults(active) or j.finished:
+                        continue
                     j.feed(toks)
+                    self.no_progress(j, len(toks))
                     if STEP_PROF:
                         p3 = _pc()
                         gap = p0 - prof_last if prof_last else 0.0  # previous step's return -> this call
@@ -719,12 +1181,16 @@ class Generator:
                 else:
                     self.cur_slot = -1  # batch steps undo the queued-ahead single step
                     ts = time.time()
+                    self.beat("batch step")
                     res = e.step_batch([j.slot for j in active])
                     tr("batch", ts, len(active), sum(len(r) for r in res))
                     self.metrics.step(active, [len(r) for r in res], time.time() - ts)
                     tf = time.time()
+                    self.faults(active)
                     for j, toks in zip(active, res):
-                        j.feed(toks)
+                        if not j.finished:
+                            j.feed(toks)
+                            self.no_progress(j, len(toks))
                     tr("feed", tf, len(active))
             except Exception as ex:
                 for j in active:
@@ -747,7 +1213,8 @@ def repetition_period(ids, max_period=200, min_span=600, min_reps=5):
     return 0
 
 
-STOP_ROLLBACK = int(os.environ.get("QE_STOP_ROLLBACK", "2"))
+STOP_ROLLBACK = env_int("QE_STOP_ROLLBACK", 2)
+MULTI_MAX = 8  # prompts in flight that share prefill batches (the engine's FLASH_MAX_PREFILLS default)
 
 
 class Job:
@@ -760,13 +1227,17 @@ class Job:
         self.glk = None  # TokenLookup of a constrained reply (grammar.py)
         self.done = threading.Event()
         self.error, self.stats, self.slot = None, None, -1
+        self.penalty, self.guarded = None, 0  # (presence, frequency) in force; loop guard: repeated turns before
         self.finished = False
         self.t_enq, self.est, self.t_est = time.time(), None, 0.0  # scheduler: prefill-cost estimate
         self.cut_at = None  # prefill position at the last cut-in by a short request (fairness)
-        # eviction value of the conversation (engine prio): the main Claude Code agent is kept
-        # (it returns after its subagents); a subagent that ended its turn without a tool call
-        # is finished and goes first
-        self.prio = 2 if getattr(ids, "label", "") == "main agent" else 1
+        self.round_tok = 0  # prompt tokens of the cut-in round in progress on this (long) prompt
+        # eviction value of the conversation (engine prio) and its scheduling class: the main agent
+        # thread (server/agents.py) is kept (it returns after its subagents) and goes first; a
+        # subagent that ended its turn without a tool call is finished and goes first on eviction
+        info = getattr(ids, "agent", None)
+        self.prio = 2 if (gen.agents.is_main_now(info) if info is not None
+                          else getattr(ids, "label", "") == "main agent") else 1
         self.prof, self.prof_detok, self.prof_emit = [], 0.0, 0.0  # QE_STEP_PROF
 
     def begin_start(self):
@@ -781,12 +1252,33 @@ class Job:
         self.stops = [s for s in (p.get("stop") or []) if s]
         self.t0 = time.time()
         g.metrics.prefill_start(self)
+        e.set_steering(*p.get("steering_sel", STEER_DEFAULT))  # this request's steering (keys the cached prefixes)
         self.slot = e.start_begin(self.ids, g.args.mtp_k, self.affinity, g.system_end(self.ids),
                                   getattr(self.ids, "mm", None))
         # after start_begin: the engine applies sampling parameters to its current slot, which
         # is this request's only now (before, they landed on whichever sequence was current)
-        e.set_sampling(temp, p.get("top_p") or d["top_p"], p.get("top_k") or d["top_k"],
-                       p.get("min_p") or d["min_p"], p.get("seed") or int(time.time() * 1e6))
+        # presence / frequency penalty: the request's, else the server default for sampled requests (greedy ones
+        # stay greedy: deterministic checks); the loop guard raises presence and seeds it with the repeated reply
+        pres, freq = p.get("presence_penalty"), p.get("frequency_penalty")
+        explicit = pres is not None or freq is not None
+        pres = float(pres if pres is not None else (getattr(g.args, "presence_penalty", 0.0) if temp > 0 else 0.0))
+        freq = float(freq if freq is not None else (getattr(g.args, "frequency_penalty", 0.0) if temp > 0 else 0.0))
+        guard = getattr(self.ids, "guard", None)
+        seed = []
+        if guard is not None:
+            pres = max(pres, guard["presence"])
+            seed = loop_guard.last_reply_tokens(self.ids, g.im_start, g.asst_ids, g.im_end, g.special_min, g.ws_ids)
+        top_p, top_k, min_p = p.get("top_p") or d["top_p"], p.get("top_k") or d["top_k"], p.get("min_p") or d["min_p"]
+        if temp <= 0 and (pres or freq) and (explicit or guard is not None):
+            temp, top_p, top_k, min_p = 1.0, 1.0, 1, 0.0  # greedy with a penalty: the penalised argmax
+        e.set_sampling(temp, top_p, top_k, min_p, p.get("seed") or int(time.time() * 1e6))
+        self.penalty = (pres, freq) if temp > 0 and (pres or freq) else None
+        if self.penalty and not e.set_penalty(pres, freq, seed):
+            self.penalty = None
+        if guard is not None:
+            e.set_no_lookup(self.slot, True)
+            self.guarded = guard["turns"]
+            g.guard_note(dict(guard, seed=len(seed)))
         e.set_prio(self.slot, self.prio)
         self.grammar = self.p.get("grammar")
         self.grammar_s = 0.0
@@ -800,6 +1292,7 @@ class Job:
         """The prompt is prefilled: first token, then this job decodes with the others."""
         g, e = self.gen, self.gen.engine
         first, self.reused, self.slot = e.start_finish(self.slot)
+        self.ds0 = g.dstats.read(self.slot)  # draft counters of the slot (engine_stats: the per-request stats line)
         # max_tokens in the engine: an MTP step accepting drafts past it would leave tokens in the
         # slot that the reply does not have, and the next turn would miss the live end (resume
         # from the prompt-end checkpoint and recompute the whole reply)
@@ -813,6 +1306,14 @@ class Job:
             e.watch_stops(self.slot)
         self.copied = e.last_copied()
         self.src = "archive" if e.last_from_archive() else ("other slot" if self.copied else "")
+        n = len(self.ids)
+        conv = getattr(getattr(self.ids, "agent", None), "conv", None)
+        later = conv is not None and conv.turns >= 2  # a later turn of a known conversation (not a cold start)
+        if n >= 16384 and 2 * self.reused < n and (self.src == "archive" or (self.prio >= 2 and later)):
+            # a long prompt that came back mostly uncached: a restore that found only an early checkpoint, or
+            # the main thread's context lost from the archive (an eviction it should have survived)
+            diag("CACHE_PARTIAL", f"slot {self.slot} prompt {n} cached {self.reused} ({100 * self.reused // n} %, "
+                 f"src {self.src or 'none'}, {'main thread' if self.prio >= 2 else 'prio %d' % self.prio})")
         g.cur_slot = self.slot
         self.t1 = time.time()
         g.metrics.prefill_done(self)
@@ -862,6 +1363,14 @@ class Job:
             self.grammar_s += time.perf_counter() - tg
         for i, t in enumerate(pending):
             if t in g.eos and not self.p.get("ignore_eos"):
+                self.finish, stop_now = "stop", True
+                pending = pending[:i]
+                break
+            if t == g.im_start and not self.p.get("ignore_eos"):
+                # <|im_start|> is never valid inside a reply: the model skipped <|im_end|> and began a
+                # turn of its own (seen at 130K+ contexts). End the turn here: the client gets the reply
+                # so far, cleanly closed, instead of a hallucinated user / tool turn.
+                print(f"stopping at a generated <|im_start|> after {self.n + i} tokens", flush=True)
                 self.finish, stop_now = "stop", True
                 pending = pending[:i]
                 break
@@ -938,13 +1447,18 @@ class Job:
 
     def check_done(self):
         """Release the slot and wake the caller once finished (or cancelled)."""
-        if not self.finished and self.cancelled():
+        if not self.finished and (self.cancelled() or self.gen.stopping):
+            self.shut = self.gen.stopping and not self.cancelled()  # shutdown: run() raises (error event)
             self.finished = True
         if not self.finished:
             return False
         if not self.done.is_set():
             if self.prio == 1 and self.finish == "stop" and "<tool_call>" not in self.text_all:
                 self.gen.engine.set_prio(self.slot, 0)  # a subagent that is done (no tool to run)
+            if getattr(self, "det", None) is not None:  # its final reply is recognised in a parent's history
+                self.gen.agents.finished(getattr(self.ids, "agent", None), self.text_all,
+                                         "<tool_call>" in self.text_all)
+            ds = engine_stats.delta(getattr(self, "ds0", None), self.gen.dstats.read(self.slot))
             trimmed = None
             if getattr(self, "keep", None) is not None:
                 trimmed = self.gen.engine.trim(self.slot, len(self.ids) + self.keep)
@@ -960,8 +1474,14 @@ class Job:
                           "cache_src": self.src,
                           "completion_tokens": self.n, "finish": self.finish, "slot": self.slot,
                           "prefill_s": self.t1 - self.t0, "decode_s": t2 - self.t1}
+            if ds is not None:
+                self.stats["drafts"] = ds  # [steps, MTP drafted, accepted, lookup drafted, accepted]
             if trimmed is not None:
                 self.stats["stop_trim"] = trimmed
+            if self.penalty:
+                self.stats["penalty"] = self.penalty
+            if self.guarded:
+                self.stats["loop_guard"] = self.guarded
             if self.grammar is not None:
                 self.stats["grammar_s"] = self.grammar_s
                 self.stats["grammar_steps"] = self.gsteps
@@ -1000,7 +1520,7 @@ def prof_write(job):
            "sum": {k: _pstats(v) for k, v in cols.items() if v}}
     if gaps:
         rec["sum"]["gap"] = _pstats(gaps)
-    with open(os.environ.get("QE_STEP_PROF_FILE", "step_prof.jsonl"), "a") as f:
+    with open(env_str("QE_STEP_PROF_FILE", "step_prof.jsonl"), "a") as f:
         f.write(json.dumps(rec) + "\n")
     S = rec["sum"]
     print(f"[prof] {len(P)} steps, {job.n / len(P):.2f} tok/step | step call mean {S['step']['mean'] * 1e3:.3f} ms "
@@ -1041,6 +1561,15 @@ def stream_bridge(gen, ids, params, affinity=0):
     return agen()
 
 
+async def fault_events(it):
+    """stream_bridge items, with an engine fault (SequenceFault) as the last item instead of an exception."""
+    try:
+        async for item in it:
+            yield item
+    except SequenceFault as ex:
+        yield ex
+
+
 def log_stats(kind, st):
     tps = st["completion_tokens"] / max(st["decode_s"], 1e-6)
     pps = (st["prompt_tokens"] - st["cached_tokens"]) / max(st["prefill_s"], 1e-6)
@@ -1052,18 +1581,32 @@ def log_stats(kind, st):
           f"{pps:.0f} tok/s) | gen {st['completion_tokens']} @ {tps:.1f} tok/s | {st['finish']}{gr}"
           f"{' | stop trim ' + ('ok' if st['stop_trim'] else 'missed') if 'stop_trim' in st else ''}",
           flush=True)
+    engine_stats.log(st, st.get("drafts"))  # [stats] lines for benchmark log parsers (QE_STATS_LOG=0: off)
 
 
 # ----------------------------------------------------------------------------- request mapping
 
 
-def template_kwargs(body, default_think):
+# reasoning efforts qwen38_syssafe.jinja knows: 'high' renders as 'xhigh', 'medium' adds no instruction, and
+# any other value ('minimal', 'max', 'none', typos) renders as 'medium' (the model's own template raises instead)
+KNOWN_EFFORTS = ("xhigh", "high", "medium", "low")
+
+
+def template_kwargs(body, default_think, default_effort=None):
+    """Template variables of a request. Effort: the request's chat_template_kwargs.reasoning_effort, else its
+    top-level reasoning_effort (OpenAI field, also read on the Anthropic path), else --reasoning-effort
+    (default_effort; None = the template's own default, xhigh). A null value counts as not sent."""
     kw = dict(body.get("chat_template_kwargs") or {})
     th = body.get("thinking")
     if isinstance(th, dict) and th.get("type") == "disabled":
         kw.setdefault("enable_thinking", False)
-    if "reasoning_effort" in body:
-        kw.setdefault("reasoning_effort", body["reasoning_effort"])
+    if kw.get("reasoning_effort") is None:
+        kw.pop("reasoning_effort", None)
+        eff = body.get("reasoning_effort")
+        if eff is None:
+            eff = default_effort
+        if eff is not None:
+            kw["reasoning_effort"] = eff
     kw.setdefault("enable_thinking", default_think)
     return kw
 
@@ -1078,6 +1621,18 @@ def structured(gen, body, kw):
         raise GrammarError("structured output is not supported by this engine (no grammar C API)")
     kw["enable_thinking"] = False
     return gen.grammars.matcher(schema)
+
+
+class InputError(ValueError):
+    """A request input the server cannot use (unreadable image, unsupported content part): HTTP 400."""
+
+
+UNSUPPORTED_PARTS = {"video_url": "video", "video": "video", "input_video": "video", "input_audio": "audio",
+                     "audio_url": "audio", "audio": "audio"}
+# documents / files (e.g. a PDF an agent read): a text note instead of an error, so that a conversation that
+# carries one in its history goes on
+OMITTED_PARTS = {"file", "document", "input_file"}
+OMITTED_NOTE = "[document omitted: this server reads only text and images]"
 
 
 def image_part(p):
@@ -1101,6 +1656,12 @@ def content_parts(parts):
     """Content list -> plain string if it has no images, else [text / image parts]."""
     out = []
     for p in parts or []:
+        if isinstance(p, dict) and p.get("type") in UNSUPPORTED_PARTS:
+            raise InputError(f"{UNSUPPORTED_PARTS[p['type']]} input is not supported (content part type {p['type']!r}); "
+                             "only text and images")
+        if isinstance(p, dict) and p.get("type") in OMITTED_PARTS:
+            out.append({"type": "text", "text": OMITTED_NOTE})
+            continue
         im = image_part(p)
         if im and im["_src"]:
             out.append(im)
@@ -1206,6 +1767,11 @@ def anthropic_to_messages(body):
                     texts.append({"type": "text", "text": b.get("text", "")})
                 elif image_part(b):
                     texts.append(image_part(b))
+                elif b.get("type") in OMITTED_PARTS:
+                    texts.append({"type": "text", "text": OMITTED_NOTE})
+                elif b.get("type") in UNSUPPORTED_PARTS:
+                    raise InputError(f"{UNSUPPORTED_PARTS[b['type']]} input is not supported (content block type "
+                                     f"{b['type']!r}); only text and images")
             if texts:
                 if any(t["type"] == "image" for t in texts):  # text blocks joined by newlines
                     parts = []
@@ -1251,34 +1817,74 @@ def anthropic_tools(tools):
 def build_app(gen: Generator, args):
     app = FastAPI()
     model_name = args.served_name
+    gen.steer = gen.engine.steer_info()  # activation steering vectors loaded by the engine (server/steering.py)
+
+    @app.get("/v1/steering")
+    async def steering():
+        return gen.steer
 
     @app.get("/health")
     async def health():
         return {"status": "ok"}
 
+    def limits():
+        """What a client needs to size its requests (vLLM / llama.cpp field names where they exist)."""
+        e = gen.engine
+        return {"max_model_len": e.max_t,                   # prompt + reply tokens of one conversation (vLLM)
+                "max_num_seqs": len(e.slots),               # conversations served at once: sequence slots (vLLM)
+                "max_prompt_tokens": max(e.slots) - gen.args.mtp_k - 2,  # longer prompts: 400 context_length_exceeded
+                "max_output_tokens": None,                  # no server cap: a reply may fill the rest of the context
+                "kv_pool_tokens": e.pool_tokens,            # KV pool of all slots together
+                "kv_cache": "ram" if e.kv_in_ram else "vram"}
+
     @app.get("/v1/models")
     async def models():
-        return {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "qengine"}]}
+        return {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "qengine",
+                                            "input_modalities": ["text", "image"] if gen.vision is not None else ["text"],
+                                            **limits()}]}
+
+    @app.get("/props")
+    async def props():  # llama.cpp-style server properties (slot count and context for tools that read /props)
+        lim = limits()
+        return {"model_alias": model_name, "total_slots": lim["max_num_seqs"],
+                "default_generation_settings": {"n_ctx": lim["max_model_len"]},
+                "modalities": {"vision": gen.vision is not None}, **lim}
 
     # ---------------- OpenAI chat completions ----------------
     @app.post("/v1/chat/completions")
     async def chat(req: Request):
         body = await req.json()
         tools = body.get("tools")
-        kw = template_kwargs(body, args.think)
+        kw = template_kwargs(body, args.think, args.reasoning_effort)
         try:
             grammar = structured(gen, body, kw)
         except GrammarError as ex:
             return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error",
                                            "param": "response_format"}}, status_code=400)
-        ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw)
+        try:
+            steer = resolve_steering(gen.steer, body)
+        except ValueError as ex:
+            return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error",
+                                           "param": "steering"}}, status_code=400)
+        try:
+            ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw, body.get("metadata"), track=True,
+                                  guard_on=body.get("loop_guard") is not False)
+        except InputError as ex:
+            return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error", "param": "messages"}},
+                                status_code=400)
+        if gen.too_long(ids):
+            return JSONResponse({"error": {"message": gen.too_long(ids), "type": "invalid_request_error",
+                                           "code": "context_length_exceeded"}}, status_code=400)
+        if body.get("loop_guard") is False:  # per request off-switch of the cross-turn loop guard
+            ids.guard = None
         stop = body.get("stop")
         params = {"temperature": body.get("temperature"), "top_p": body.get("top_p"),
                   "top_k": body.get("top_k"), "min_p": body.get("min_p"), "seed": body.get("seed"),
                   "max_tokens": body.get("max_completion_tokens") or body.get("max_tokens"),
                   "stop": [stop] if isinstance(stop, str) else stop,
                   "ignore_eos": bool(body.get("ignore_eos")),  # benchmarks (vllm bench serve --ignore-eos)
-                  "grammar": grammar}
+                  "grammar": grammar, "steering_sel": steer,
+                  "presence_penalty": body.get("presence_penalty"), "frequency_penalty": body.get("frequency_penalty")}
         rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
         parser = Parser(kw.get("enable_thinking", True))
 
@@ -1302,7 +1908,12 @@ def build_app(gen: Generator, args):
                     return "data: " + json.dumps(d, ensure_ascii=False) + "\n\n"
                 started = False
                 sse_s = [0.0, 0]  # QE_STEP_PROF: event-loop time of parser + chunk JSON, chunks
-                async for item in stream_bridge(gen, ids, params, aff):
+                async for item in fault_events(stream_bridge(gen, ids, params, aff)):
+                    if isinstance(item, SequenceFault):  # the engine failed this request: an error event, then the end
+                        yield "data: " + json.dumps({"error": {"message": f"engine error: {item}", "type": "server_error",
+                                                               "code": 500}}) + "\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
                     if not started:  # role chunk with the first token: clients measure TTFT on it
                         started = True
                         yield chunk({"role": "assistant", "content": ""})
@@ -1338,7 +1949,10 @@ def build_app(gen: Generator, args):
 
         parts = {"reasoning": "", "content": ""}
         st = None
-        async for item in stream_bridge(gen, ids, params, aff):
+        async for item in fault_events(stream_bridge(gen, ids, params, aff)):
+            if isinstance(item, SequenceFault):
+                return JSONResponse({"error": {"message": f"engine error: {item}", "type": "server_error"}},
+                                    status_code=500)
             if isinstance(item, dict):
                 st = item
                 for kind, t in parser.feed("", final=True):
@@ -1362,29 +1976,49 @@ def build_app(gen: Generator, args):
     @app.post("/v1/messages/count_tokens")
     async def count_tokens(req: Request):
         body = await req.json()
-        ids, _ = gen.prompt(anthropic_to_messages(body), anthropic_tools(body.get("tools")),
-                            template_kwargs(body, args.think))
+        try:
+            ids, _ = gen.prompt(anthropic_to_messages(body), anthropic_tools(body.get("tools")),
+                                template_kwargs(body, args.think, args.reasoning_effort))
+        except InputError as ex:
+            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
+                                status_code=400)
         return {"input_tokens": len(ids)}
 
     @app.post("/v1/messages")
     async def messages(req: Request):
         body = await req.json()
-        if os.environ.get("QE_DUMP_PROMPTS"):
-            with open(os.path.join(os.environ["QE_DUMP_PROMPTS"], f"{time.time():.3f}.json"), "w") as f:
+        if env_str("QE_DUMP_PROMPTS"):
+            with open(os.path.join(env_str("QE_DUMP_PROMPTS"), f"{time.time():.3f}.json"), "w") as f:
                 json.dump(body, f, ensure_ascii=False, indent=1)
         tools = anthropic_tools(body.get("tools"))
-        kw = template_kwargs(body, args.think)
+        kw = template_kwargs(body, args.think, args.reasoning_effort)
         try:
             grammar = structured(gen, body, kw)
         except GrammarError as ex:
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
                                 status_code=400)
-        msgs = anthropic_to_messages(body)
-        prev = dict(msgs[-1]) if msgs else None  # before prompt() rewrites image parts
-        ids, aff = gen.prompt(msgs, tools, kw)
+        try:
+            steer = resolve_steering(gen.steer, body)
+        except ValueError as ex:
+            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
+                                status_code=400)
+        try:
+            msgs = anthropic_to_messages(body)
+            prev = dict(msgs[-1]) if msgs else None  # before prompt() rewrites image parts
+            ids, aff = gen.prompt(msgs, tools, kw, body.get("metadata"), track=True,
+                                  guard_on=body.get("loop_guard") is not False)
+        except InputError as ex:
+            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
+                                status_code=400)
+        if gen.too_long(ids):
+            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": gen.too_long(ids)}},
+                                status_code=400)
+        if body.get("loop_guard") is False:  # per request off-switch of the cross-turn loop guard
+            ids.guard = None
         params = {"temperature": body.get("temperature"), "top_p": body.get("top_p"),
                   "top_k": body.get("top_k"), "max_tokens": body.get("max_tokens"),
-                  "stop": body.get("stop_sequences"), "grammar": grammar}
+                  "stop": body.get("stop_sequences"), "grammar": grammar, "steering_sel": steer,
+                  "presence_penalty": body.get("presence_penalty"), "frequency_penalty": body.get("frequency_penalty")}
         mid = "msg_" + uuid.uuid4().hex[:24]
         parser = Parser(kw.get("enable_thinking", True))
         stop_map = {"stop": "end_turn", "length": "max_tokens"}
@@ -1426,7 +2060,11 @@ def build_app(gen: Generator, args):
                                                           "delta": delta}))
                     return out
 
-                async for item in stream_bridge(gen, ids, params, aff):
+                async for item in fault_events(stream_bridge(gen, ids, params, aff)):
+                    if isinstance(item, SequenceFault):  # the engine failed this request: an error event, then the end
+                        yield ev("error", {"type": "error", "error": {"type": "api_error",
+                                                                       "message": f"engine error: {item}"}})
+                        return
                     if isinstance(item, dict):
                         st = item
                         for kind, t in parser.feed("", final=True):
@@ -1460,7 +2098,10 @@ def build_app(gen: Generator, args):
 
         parts = {"reasoning": "", "content": ""}
         st = None
-        async for item in stream_bridge(gen, ids, params, aff):
+        async for item in fault_events(stream_bridge(gen, ids, params, aff)):
+            if isinstance(item, SequenceFault):
+                return JSONResponse({"type": "error", "error": {"type": "api_error",
+                                                                "message": f"engine error: {item}"}}, status_code=500)
             if isinstance(item, dict):
                 st = item
                 for kind, t in parser.feed("", final=True):
@@ -1494,12 +2135,19 @@ def resolve_model_args(args):
         args.served_name = d["served_name"]
     if args.mtp_k is None:
         args.mtp_k = d["mtp_k"]
+    if args.devices is None:
+        vis = [x for x in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if x.strip()]
+        args.devices = ",".join(str(i) for i in range(len(vis))) if vis else "0,1,2"
     if args.split is None:
-        args.split = d["split"]
+        # the profile's split is per GPU (Flash-Next: 3 values); another GPU count uses the engine's default
+        sp = d["split"] or ""
+        args.split = sp if len([x for x in sp.split(",") if x]) in (0, len(args.devices.split(","))) else ""
+    if args.prefill_chunk_idle is None:
+        args.prefill_chunk_idle = d.get("prefill_chunk_idle", 0)
     for k in ("drop_empty_turns", "merge_system"):
         v = getattr(args, k)
         setattr(args, k, bool(d[k]) if v is None else bool(v))
-    if not args.engine_lib and not os.environ.get("QE_LIB"):
+    if not args.engine_lib and not env_str("QE_LIB"):
         lib = os.path.join(ROOT, d["lib"])
         args.engine_lib = lib if os.path.exists(lib) else os.path.join(ROOT, "build", "libqengine.so")
     if args.vision and not d["vision"]:
@@ -1514,8 +2162,17 @@ def parse_args(argv=None):
     default_tmpl = os.path.join(ROOT, "server/templates/qwen38_syssafe.jinja")
     ap.add_argument("--template", default=default_tmpl if os.path.exists(default_tmpl) else None,
                     help="chat template (default: server/templates/qwen38_syssafe.jinja, else the model's own)")
-    ap.add_argument("--devices", default="0,1,2")
-    ap.add_argument("--max-ctx", type=int, default=262144)
+    ap.add_argument("--devices", default=None,
+                    help="GPU indices within CUDA_VISIBLE_DEVICES (default: every visible GPU, else 0,1,2); "
+                         "Flash-Next runs on 2 or 3")
+    def ctx_arg(v):  # 262144, 256K, 1M (K = 1024 tokens)
+        m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*", v)
+        if not m:
+            raise argparse.ArgumentTypeError("a token count (262144, 512K, 1M)")
+        return int(float(m.group(1)) * {"": 1, "k": 1024, "m": 1024 * 1024}[m.group(2).lower()])
+    ap.add_argument("--max-ctx", type=ctx_arg, default=262144,
+                    help="context per conversation (default 262144); Flash-Next above 262144 (up to 1M) turns on "
+                         "YaRN RoPE scaling and needs FLASH_KV=ram")
     ap.add_argument("--mtp-k", type=int, default=None,
                     help="max MTP drafts per step (adaptive; default per model: 27B 7, Flash-Next 3)")
     ap.add_argument("--temperature", type=float, default=None,
@@ -1525,8 +2182,13 @@ def parse_args(argv=None):
     ap.add_argument("--min-p", type=float, default=None, help="default when request has none (generation_config)")
     ap.add_argument("--mtp-file", default=None,
                     help="MTP head weights for the engine (sets $QE_MTP_FILE; default: the engine's own choice, "
-                         "for 27B model_mtp_ft.safetensors when present)")
+                         "for 27B model_mtp_ft.safetensors when present, else downloaded once from the latest "
+                         "release into ~/.cache/qengine/assets; QE_FETCH_ASSETS=0: no download)")
     ap.add_argument("--think", type=int, default=1, help="default enable_thinking")
+    ap.add_argument("--reasoning-effort", default=env_str("QE_REASONING_EFFORT"),
+                    help="default reasoning effort for requests that send none (xhigh, high = xhigh, medium, low; "
+                         "a request's reasoning_effort or chat_template_kwargs.reasoning_effort wins; other values "
+                         "render as medium); env QE_REASONING_EFFORT; default: unset = the template's own (xhigh)")
     ap.add_argument("--served-name", default=None,
                     help="model id in the API (default per model: qwen3.8-27b-qengine / qwen3.8-flash-next-qengine)")
     ap.add_argument("--tokenizer", default=None,
@@ -1543,13 +2205,17 @@ def parse_args(argv=None):
                     help="1: merge several leading system messages into one before the template "
                          "(default per model: Flash-Next 1, 27B 0; qwen38_syssafe.jinja merges them anyway)")
     ap.add_argument("--vision", type=int, default=0,
-                    help="1: load the vision encoder (images in prompts; ~1 GB on one GPU, less KV cache)")
+                    help="1: load the vision encoder (images in prompts; 27B: ~1.3 GB on one GPU, less KV cache; "
+                         "Flash-Next: ~0.6 GB, weights streamed from host RAM)")
     ap.add_argument("--vision-device", default="", help="torch device of the encoder (default: last GPU)")
     ap.add_argument("--max-image-pixels", type=int, default=4 * 1024 * 1024,
                     help="larger images are downscaled (1 token per 32x32 pixels)")
     ap.add_argument("--prefill-chunk", type=int, default=2048,
                     help="prompt chunk (tokens) between decode bursts of the running sequences "
                          "(0: a prompt is prefilled at once, the others wait)")
+    ap.add_argument("--prefill-chunk-idle", type=int, default=None,
+                    help="prompt chunk (tokens) while no other sequence decodes or waits (default per "
+                         "model: Flash-Next 4096 = its big prefill batch, 27B 0 = --prefill-chunk)")
     ap.add_argument("--prefill-share", type=float, default=0.5,
                     help="share of the GPU time the running sequences keep while another prompt "
                          "is prefilled (0.5: they decode at ~half their speed, the prefill takes "
@@ -1562,6 +2228,9 @@ def parse_args(argv=None):
     ap.add_argument("--prefill-aging", type=float, default=4000,
                     help="queue order: least prefill work first, every second of waiting counts "
                          "as this many tokens (0 = pure shortest-first)")
+    ap.add_argument("--burst-wait", type=float, default=5.0,
+                    help="ms: on an idle server, the first request of a burst waits until none has arrived for this long "
+                         "(at most 30 ms) so the burst shares one prefill batch (0 = start at once)")
     ap.add_argument("--preempt-max", type=int, default=1024,
                     help="a queued request with at most this many tokens to prefill (a tool turn "
                          "of a cached conversation) is started between the chunks of a long "
@@ -1569,8 +2238,36 @@ def parse_args(argv=None):
     ap.add_argument("--preempt-min", type=int, default=8192,
                     help="only a prefill with at least this many tokens left is cut in on, and "
                          "at most once per this many tokens of its progress")
+    ap.add_argument("--main-bonus", type=float, default=200000,
+                    help="queue order: the main agent thread counts as this many tokens less prefill work "
+                         "(it goes first; a subagent passes it only after waiting main-bonus / prefill-aging "
+                         "seconds; 0 = no precedence)")
+    ap.add_argument("--backfill-wait", type=float, default=30,
+                    help="a queued request that does not fit the KV pool lets smaller ones that fit start "
+                         "first until it has waited this many seconds (0 = strict order: it blocks the queue)")
+    ap.add_argument("--main-agent-re", default=None,
+                    help="regex for the main agent thread, searched in the system prompt and the tool names "
+                         "(overrides the automatic detection; env QE_MAIN_AGENT_RE)")
+    ap.add_argument("--sort-tools", type=int, default=1,
+                    help="render the tools sorted by name with sorted JSON keys, so a client that reorders the same "
+                         "tools between turns keeps the prompt cache (0 = the client's order)")
     ap.add_argument("--loop-guard-tokens", type=int, default=600,
                     help="end a reply whose last N+ tokens are one short fragment repeated (0 = off)")
+    ap.add_argument("--presence-penalty", type=float, default=env_float("QE_PRESENCE_PENALTY", 0.0),
+                    help="presence penalty of sampled requests that send none (Claude Code's Anthropic API never "
+                         "does); env QE_PRESENCE_PENALTY")
+    ap.add_argument("--frequency-penalty", type=float, default=env_float("QE_FREQUENCY_PENALTY", 0.0),
+                    help="frequency penalty of sampled requests that send none; env QE_FREQUENCY_PENALTY")
+    ap.add_argument("--loop-guard-turns", type=int, default=env_int("QE_LOOP_GUARD_TURNS", 3),
+                    help="cross-turn loop guard: after N consecutive identical (reply, result) turns of a "
+                         "conversation the next turn runs with --loop-guard-penalty on the repeated reply's tokens "
+                         "and no lookup drafts (0 = off); env QE_LOOP_GUARD_TURNS")
+    ap.add_argument("--loop-guard-penalty", type=float,
+                    default=env_float("QE_LOOP_GUARD_PENALTY", 1.5),
+                    help="presence penalty of a guarded turn (2.0 from 2N repeated turns); env QE_LOOP_GUARD_PENALTY")
+    ap.add_argument("--loop-guard-note", type=int, default=env_int("QE_LOOP_GUARD_NOTE", 1),
+                    help="guarded turn: append a server note to the latest tool result (the same call returned the "
+                         "same result N times, change the approach); 0 = off; env QE_LOOP_GUARD_NOTE")
     ap.add_argument("--metrics-port", type=int, default=9393,
                     help="live monitoring (dashboard, qetop, /metrics) on this port; 0 = off")
     ap.add_argument("--metrics-host", default="127.0.0.1")
@@ -1584,16 +2281,27 @@ def parse_args(argv=None):
     ap.add_argument("--disk-cache-gb", type=float, default=200)
     ap.add_argument("--persist-idle", type=float, default=120,
                     help="seconds idle before live conversations are saved to the disk cache")
+    ap.add_argument("--log-file", default=env_str("QE_LOG_FILE", "auto"),
+                    help="persistent log: the server's whole output (also the engine's) is appended to this file with "
+                         "a timestamp per line and survives crashes and restarts (auto: "
+                         "~/.cache/qengine/logs/<served-name>.log; '' or 0: off); env QE_LOG_FILE (0: off, empty: unset)")
+    ap.add_argument("--log-mb", type=float, default=env_float("QE_LOG_MB", 64.0),
+                    help="size of the persistent log before it is rotated (3 old files are kept); env QE_LOG_MB")
     args = ap.parse_args(argv)
     resolve_model_args(args)
     if not args.template:
         args.template = os.path.join(args.model, "chat_template.jinja")
     args.think = bool(args.think)
+    if args.reasoning_effort is not None:
+        args.reasoning_effort = args.reasoning_effort.strip().lower() or None  # '' = unset, like the env var
+    if args.reasoning_effort is not None and args.reasoning_effort not in KNOWN_EFFORTS:
+        print(f"[server] warning: --reasoning-effort {args.reasoning_effort!r} is not one of "
+              f"{', '.join(KNOWN_EFFORTS)}: the template renders it as medium", flush=True)
     # the MTP head fine-tuned on the engine's own answers: +8% accepted drafts
     ft = os.path.join(args.model, "model_mtp_ft.safetensors")
     if args.mtp_file:
         os.environ["QE_MTP_FILE"] = args.mtp_file
-    elif "QE_MTP_FILE" not in os.environ and os.path.exists(ft):
+    elif env_str("QE_MTP_FILE") is None and os.path.exists(ft):
         os.environ["QE_MTP_FILE"] = ft
     if args.disk_cache:
         os.environ["QE_DISK_CACHE"] = args.disk_cache
@@ -1601,10 +2309,49 @@ def parse_args(argv=None):
     return args
 
 
+def start_log(args):
+    """The persistent log (server/logtee.py), before the engine loads; a header with the build and settings."""
+    lf = args.log_file
+    if not lf or lf in ("0", "off", "none"):
+        return
+    import logtee
+    import subprocess
+    import sys
+    path = logtee.default_path(args.served_name or "qengine") if lf == "auto" else os.path.expanduser(lf)
+    try:
+        build = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short=7", "HEAD"], capture_output=True,
+                               text=True, timeout=3).stdout.strip()
+    except Exception:
+        build = ""
+    build = build or os.path.basename(os.path.realpath(ROOT))
+    env = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items())
+                   if k.startswith(("QE_", "FLASH_", "CUDA_VISIBLE", "CUDA_MODULE")))
+    try:
+        logtee.install(path, args.log_mb, 3, f"==== qengine server start: pid {os.getpid()}, build {build} "
+                                             f"({os.path.realpath(ROOT)}), log {path}\n"
+                                             f"argv: {' '.join(sys.argv)}\nenv: {env}")
+    except Exception as ex:  # never keep the server from starting
+        print(f"persistent log off: {ex}", flush=True)
+
+
 def main():
     args = parse_args()
+    start_log(args)
+    if not args.profile.is_flash:  # 27B: tuned MTP head + draft vocabulary from the latest release if missing
+        import assets
+        assets.ensure(args.model)
+    try:  # kill -USR1 <pid>: Python stacks of every thread (the native ones: gdb -p <pid>)
+        faulthandler.register(signal.SIGUSR1, all_threads=True, chain=False)
+    except Exception:
+        pass
     gen = Generator(args)
-    uvicorn.run(build_app(gen, args), host=args.host, port=args.port, log_level="warning")
+    class Server(uvicorn.Server):  # SIGTERM / SIGINT: end the requests first, then uvicorn's wait for the streams
+        def handle_exit(self, sig, frame):
+            if not gen.stopping:
+                gen.stop_requests()
+            super().handle_exit(sig, frame)
+
+    Server(uvicorn.Config(build_app(gen, args), host=args.host, port=args.port, log_level="warning")).run()
     gen.metrics.save()
     # uvicorn returns after SIGTERM / SIGINT: save the live conversations before exiting
     if args.disk_cache:

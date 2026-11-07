@@ -8,12 +8,23 @@ with tensor parallelism 3 over PCIe.
 in our benchmark (see [Benchmark summary](#benchmark-summary)), and well ahead of SGLang, Ollama and LM Studio
 in our quick tests.
 
+> **QEngine 1.3.3.1: Qwen3.8-Flash-Next.** QEngine 1.3.3.1 runs Qwen3.8-Flash-Next (INT4) on 3 or 2 RTX 3090s with
+> image input, an optional KV cache in host RAM, an opt-in context of up to 1M tokens, pinned system prompts for
+> agents and faster prefill on 2 cards: see [Qwen3.8-Flash-Next](#qwen38-flash-next)
+> and the ready-to-run model on [Hugging Face](https://huggingface.co/bpx03/Qwen3.8-Flash-Next-QEngine); the `latest`
+> Docker image runs both models. 1.3.3.1 fixes a case where a reply could pick up text from another conversation
+> running at the same time; please upgrade, see the [release notes](https://github.com/bpx03/QEngine/releases/tag/v1.3.3.1).
+
 - C++/CUDA engine (`src/`, about 26k lines), built as a shared library (`libqengine.so`).
 - Python server (`server/`) that loads the library through ctypes and exposes an OpenAI-compatible
   API (`/v1/chat/completions`, `/v1/models`) and an Anthropic-compatible API (`/v1/messages`,
   `/v1/messages/count_tokens`). It works with agentic clients such as Claude Code.
-- **Experimental preview on this branch:** a second engine for **Qwen3.8-Flash-Next**, see
-  [Qwen3.8-Flash-Next (experimental preview)](#qwen38-flash-next-experimental-preview).
+  `/v1/models` (and a llama.cpp-style `GET /props`) reports the limits a client needs to size its requests:
+  `max_model_len` (prompt + reply tokens of one conversation), `max_num_seqs` (conversations served at once),
+  `max_prompt_tokens` (longer prompts get HTTP 400 `context_length_exceeded`), `max_output_tokens` (`null`: no cap
+  beyond the context), `kv_pool_tokens` (KV pool of all conversations together), `kv_cache` (`vram` or `ram`) and
+  `input_modalities`; `/props` adds `total_slots` and `default_generation_settings.n_ctx`.
+- A second engine for **Qwen3.8-Flash-Next**, see [Qwen3.8-Flash-Next](#qwen38-flash-next).
 
 ## Hardware requirements and limitations
 
@@ -28,7 +39,8 @@ in our quick tests.
 - **1× RTX 3090 is experimental**: it starts only with `QE_MAX_SEQS` ≤ 4 (about 85K–112K tokens of context,
   around 100 tok/s for a single user).
 - **Device selection**: `QE_DEVICES=0,2 server/run.sh 8080` (physical GPU ids), `--devices` (indices within
-  `CUDA_VISIBLE_DEVICES`), or `QE_GPUS` in Docker. Counts other than 3 start with a warning.
+  `CUDA_VISIBLE_DEVICES`), or `QE_GPUS` in Docker. By default every visible GPU is used; counts other than 2 or 3
+  start with a warning.
 - **sm_86 only**: `CMakeLists.txt` builds for `CMAKE_CUDA_ARCHITECTURES 86`. Other GPU models are untested.
 - One model only: Qwen3.8-27B INT4 (RedHatAI compressed-tensors W4A16 layout). Other checkpoints or
   quantizations are not supported.
@@ -41,7 +53,43 @@ patched open NVIDIA kernel driver (the community P2P patch for GeForce cards:
 https://github.com/tinygrad/open-gpu-kernel-modules, with Resizable BAR enabled). With the stock GeForce
 driver, P2P is not available; the engine detects this and falls back to a slower path through host
 memory (the same as `QE_P2P=0`): all-reduces go through pinned host memory, the position-split KV
-layout is disabled (smaller KV pool) and decode and prefill are slower than the published numbers.
+layout is disabled (smaller KV pool) and decode and prefill are slower than the published numbers. For
+Flash-Next the attention exchanges between the cards also go through pinned host memory then (earlier versions
+crashed in the first prefill without P2P); measured with `QE_P2P=0` on 3 GPUs, a 16K prompt
+takes 6.0 s instead of 2.8 s and decode runs at about 210 tok/s.
+
+**Interconnect probe (multi-socket / SYS topologies).** At startup both engines measure every GPU pair for a few
+milliseconds (SM stores, SM loads by the receiver, copy-engine copies, copies staged through host memory), how much
+each transfer slows down a compute kernel running next to it (the co-run tax), and whether data sent over P2P really
+arrives intact. The log shows the topology and the result (3× RTX 3090, PCIe 4.0 x16, one NUMA node):
+
+```
+[comm] topology: numa -1,-1,-1 (1 node), PCIe x16,x16,x16, P2P rank 0-1:0 0-2:0 1-2:0
+[comm] P2P data check: SM loads, SM stores and copy engine ok on every pair (...)
+[comm] prefill transfers: P2P SM loads / stores, pairs 1<-0:pull 2<-0:pull 0<-1:pull 2<-1:pull 0<-2:pull 1<-2:pull (FLASH_COMM=auto, auto: P2P tax 1.36 (median of 5 runs, 1.35-1.37; cap 1.30, 1 NUMA node cap 1.90 on a narrow link, severe 3.00, 1 NUMA node, narrowest link x16), CE tax 1.03, P2P 27 CE 26 host 13 GB/s: P2P kept: tax over the cap, under the 1 NUMA node cap)
+```
+
+With `FLASH_COMM=auto` (the default) Flash-Next keeps P2P on fast links (the receiving card pulls the rows), moves the
+prefill transfers to the copy engine on slow, narrow (e.g. a card in an x4 slot) or cross-NUMA links, and never uses a transport that failed the data
+check. The `[comm]` line ends with the reason for the choice. Decode keeps its path. `FLASH_COMM` (Flash-Next) and
+`QE_COMM` (27B) force a path: `auto` (default), `p2p`, `ce` (copy engine), `host` (staged through pinned host
+memory). The full rule and its thresholds are in [docs/advanced.md](docs/advanced.md#how-flash_commauto--qe_commauto-choose-a-path).
+
+**When to set `FLASH_COMM=ce` yourself.** `auto` sees only what the startup probe can measure. Set
+`FLASH_COMM=ce` (Docker: `-e FLASH_COMM=ce`; 27B: `QE_COMM=ce`) when:
+
+- long prompts fail with `non-finite values` (HTTP 500) or the log shows `GUARD` lines while the `[comm]` line says P2P;
+- a card is connected through something the link width does not show: a PCIe switch, a riser or extension cable, a
+  chipset (PCH) slot or a bifurcated slot;
+- the cards differ (e.g. an RTX 3090 next to a 3090 Ti) or sit in slots of different PCIe generations, and the
+  `[comm]` line shows a P2P co-run tax well above the copy engine's (about 1.9 or more) with P2P kept;
+- prefill on your box is clearly slower than the numbers below while `[comm]` says P2P.
+
+The copy engine gives the same output; on fast x16 links P2P is a few percent faster in prefill, so leave `auto` there.
+
+**NUMA.** On a machine with several NUMA nodes, Flash-Next places pinned host memory by GPU: each card's host-backed
+expert groups and its staging buffers on the card's node, the pinned n-gram table interleaved over the nodes of the
+GPUs. On a single-node machine nothing changes.
 
 ## Features
 
@@ -68,12 +116,64 @@ layout is disabled (smaller KV pool) and decode and prefill are slower than the 
   (`--disk-cache`).
 - **Scheduling**: shortest-prefill-first queue with aging, short requests can preempt long prefills
   between chunks, prefill chunks interleaved with running decodes.
+  - The **main agent thread** of an agent session goes first: in the prefill queue (`--main-bonus`, a subagent
+    passes it only after waiting `main-bonus / prefill-aging` seconds, 50 s by default), on a long subagent
+    prefill in progress, and in the KV eviction order. When running subagents fill the pool, the main thread is
+    admitted at once by pausing the lowest-priority decoding sequences (never a prompt being prefilled, never
+    another main thread); they resume where they stopped.
+  - The main thread is recognised by behaviour, not by its prompt text: requests are grouped by the client's
+    session id (Claude Code `metadata.user_id`), conversations by their message history, and the main thread is
+    the one that receives the other conversations' results. Before that, a Claude Code-like system prompt with an
+    agent-spawning tool (`Agent`, `Task`) marks it. `--main-agent-re` (or `QE_MAIN_AGENT_RE`) forces it by a regex
+    on the system prompt or the tool names. A session where no main thread could be identified is flagged in
+    `qetop` and `/api/stats`.
+  - A request that does not fit the KV pool no longer blocks the queue: smaller ones that fit start first, until
+    it has waited `--backfill-wait` seconds (default 30; 0 = strict order).
+- **KV pool under pressure** (27B):
+  - A conversation's region grows by at least `QE_POOL_MIN_HEAD` tokens (default 2048, or 1/16 of its size if
+    larger), so a nearly full pool does not re-place regions on every step.
+  - When room runs out, idle conversations are archived to host RAM (least recently used first, finished ones
+    first, the main thread last) before any running conversation is squeezed.
+  - When the running conversations still do not fit, the engine preempts one of them instead of ending its reply.
+    The victim is the lowest priority, then the most recently admitted. Its KV and recurrent state go to the RAM
+    archive (`QE_KV_ARCHIVE_GB`), and its stream pauses without an end token.
+  - Paused conversations resume in priority, then arrival, order, as soon as every running sequence keeps its
+    headroom. They continue exactly where they stopped: drafts and lookup history are kept. This works for any
+    number of conversations.
+  - A reply ends early only when a single conversation is larger than the pool.
+- **Repetition control** (both models):
+  - `presence_penalty` / `frequency_penalty` request fields (OpenAI and Anthropic API), applied in the GPU
+    sampler (also to speculative drafts). Default 0; `--presence-penalty` / `--frequency-penalty` (or
+    `QE_PRESENCE_PENALTY` / `QE_FREQUENCY_PENALTY`) set it for sampled requests that send none.
+  - **Cross-turn loop guard**: when an agent repeats the same reply with the same result `--loop-guard-turns` times
+    in a row (default 3; 0 = off), the next turn gets a short server note appended to the latest tool result (the
+    same call returned the same result N times, change the approach; `--loop-guard-note 0` or
+    `QE_LOOP_GUARD_NOTE=0` turns the note off), a presence penalty on the repeated reply (`--loop-guard-penalty`,
+    1.5; 2.0 from twice the turn count) and no lookup drafts. A repeated "ok", a call that gets new output and a
+    turn the user typed never trigger it. `"loop_guard": false` in a request turns it off for that request.
+    Triggers show up as a warning in the log, in `/api/stats` and in `qetop`.
+  - Within one reply, a reply whose last `--loop-guard-tokens` tokens (default 600) are one short fragment repeated
+    is ended.
 - **Structured output**: `response_format` with `json_object` / `json_schema` through llguidance
   grammars, enforced in the engine together with speculative decoding.
+- **Turn end**: a generated `<|im_start|>` ends the reply like the end-of-turn token (both models; not with
+  `ignore_eos`), so a reply never continues into a turn the model made up.
 - **Tool calls** (OpenAI `tools` and Anthropic `tool_use` / `tool_result`) and thinking on/off with
-  reasoning-effort levels (chat template in `server/templates/`).
-- **Vision** (`--vision 1`): images in Anthropic and OpenAI messages; the ViT encoder runs in PyTorch on
-  the last GPU, M-RoPE positions as in Hugging Face transformers, and image tokens take part in prefix caching.
+  reasoning-effort levels (chat template in `server/templates/`). The tools are rendered sorted by name with sorted
+  JSON keys, so a client that reorders the same tools between turns keeps the prompt cache (`--sort-tools 0`: the
+  client's order).
+- **Reasoning effort**: `xhigh` (default of the chat template; `high` is the same), `medium` or `low`, per request
+  through `reasoning_effort` (OpenAI field, also read in Anthropic requests) or `chat_template_kwargs`.
+  `--reasoning-effort low` (or `QE_REASONING_EFFORT=low`) sets the default for requests that send none, on both
+  models; a request's own value still wins. Values the server's template does not know (e.g. `minimal`, `max`) are
+  treated as `medium` (the model's stock template, `--template`, rejects them). With thinking off the effort has no
+  effect.
+- **Vision** (`--vision 1`, both models): images in Anthropic and OpenAI messages; the ViT encoder runs in PyTorch
+  on the last GPU, M-RoPE positions as in Hugging Face transformers, and image tokens take part in prefix caching
+  (keyed on the image content). Unreadable images and video / audio parts get HTTP 400, document / file parts
+  become a short "[document omitted …]" note; `/v1/models` lists the input modalities. For Flash-Next see [Image input](#image-input-flash-next).
+- **Activation steering** (both models): control vectors in the llama.cpp control-vector GGUF format, `add` or
+  `project` mode, chosen per request (see [Activation steering](#activation-steering)).
 - **Monitoring**: live web dashboard and Prometheus metrics on a separate port (default
   `http://127.0.0.1:9393/`), terminal monitor `server/qetop.py`.
 
@@ -106,25 +206,52 @@ Download the checkpoint (includes the MTP head `model_mtp.safetensors`):
 hf download RedHatAI/Qwen3.8-27B-INT4 --local-dir models/Qwen3.8-27B-INT4
 ```
 
-Two additional files are published as **release assets** of this repository (not in git). Put both into
-`models/Qwen3.8-27B-INT4/`:
+Two additional files are published as **release assets** of this repository (not in git), attached to the
+[latest release](https://github.com/bpx03/QEngine/releases/latest) (unchanged since v1.0). The server
+**downloads them automatically on the first start** when the model directory lacks them: into
+`~/.cache/qengine/assets` (in Docker the `qengine-cache` volume; the model directory is never written, it may be
+mounted read-only), checked against the release's `SHA256SUMS` (a mismatch is refused), and reused on later starts
+without network. The start waits at most 2 minutes for the download (`QE_FETCH_WAIT_S`); on a slower link the server
+starts with the stock head and uses the files from the next start. `QE_FETCH_ASSETS=0` turns the download off. Without network the server logs a warning and starts
+without them. For offline machines, put both into `models/Qwen3.8-27B-INT4/` by hand:
+
+```bash
+cd models/Qwen3.8-27B-INT4
+for f in model_mtp_ft.safetensors token_rank.bin SHA256SUMS; do
+  curl -LO https://github.com/bpx03/QEngine/releases/latest/download/$f
+done
+sha256sum -c SHA256SUMS
+```
 
 | file | size | what |
 |---|---:|---|
 | `token_rank.bin` | 992,308 B | token-frequency ranking for the MTP draft vocabulary (`tools/draft_vocab.py`) |
 | `model_mtp_ft.safetensors` | 849,400,392 B | MTP head fine-tuned on the engine's own answers |
 
-Check them with `sha256sum -c SHA256SUMS` (also a release asset). Without them the engine still runs:
+`token_rank.bin` is the same file as `data/flash-next/token_rank.bin` (both models share the tokenizer). Without them the engine still runs:
 without `token_rank.bin` the drafts use the full vocabulary, and without `model_mtp_ft.safetensors` it
 uses the checkpoint's original MTP head (`QE_MTP_FILE` selects another head file). Both make it slower
 than the published numbers (fewer accepted drafts per step, more expensive drafting).
 
 ## Run
 
+The defaults are the best measured configuration; most setups change only these:
+
+| what | 27B | Flash-Next | Docker |
+|---|---|---|---|
+| port | `server/run.sh <port>` | same | `-p <port>:8080` |
+| which GPUs | `QE_DEVICES=0,2` | same | `-e QE_GPUS=0,2` |
+| **VRAM reserve per card** (a card that also drives a desktop needs more) | `QE_RESERVE_GB=1.5,3,1.5` (default 1.5) | `FLASH_EC_MARGIN_MB=256,2048,256` (default 256) | the same variable with `-e` |
+| more conversations / longer context | `QE_MAX_SEQS` | `FLASH_KV=ram FLASH_KV_RAM_TOKENS=4M` (~74K tokens per GB of host RAM) | the same variables with `-e` |
+| steering vector | `QE_STEER=<file.gguf>` | same | `-e QE_STEERING=1` or a vector name |
+
+A value per card is a comma list in GPU order (a short list repeats its last value). Other settings:
+[docs/advanced.md](docs/advanced.md).
+
 ```bash
 server/run.sh 8080                    # OpenAI + Anthropic API on 127.0.0.1:8080, GPUs 0,1,2
 QE_DEVICES=0,2 server/run.sh 8080     # tensor parallel 2 on GPUs 0 and 2
-server/run.sh 8080 --vision 1         # with image input (encoder on the last GPU, less KV room)
+server/run.sh 8080 --vision 1         # with image input (encoder on the last GPU, less KV room; Flash-Next too)
 server/run.sh 8080 --think 0          # thinking off by default
 python3 server/app.py --help          # all options
 ```
@@ -171,57 +298,261 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 Anthropic API: `POST /v1/messages` with the usual `messages`, `system`, `tools` and `max_tokens`
 fields. For Claude Code, point `ANTHROPIC_BASE_URL` at the server and set
 `CLAUDE_CODE_ATTRIBUTION_HEADER=0` (the server strips the per-request attribution line anyway, so the
-prompt prefix stays cacheable).
+prompt prefix stays cacheable). A prompt longer than the largest context slot is answered with HTTP 400
+(`prompt is too long: N tokens > M maximum`, both APIs) before any streaming starts, so a client such as Claude Code
+can compact the conversation and retry.
 
-Useful environment variables:
+**Per-request statistics.** After every request the server prints, next to its `[chat]` / `[messages]` line, the
+engine's numbers in the formats common benchmark log parsers read (vLLM's `SpecDecoding metrics`, llama.cpp's
+`prompt eval time` / `eval time`):
+
+```
+[stats] SpecDecoding metrics: Mean acceptance length: 3.21, Accepted throughput: 99.80 tokens/s, Drafted throughput: 131.20 tokens/s, Accepted: 482 tokens, Drafted: 634 tokens, Avg Draft acceptance rate: 76.0% (MTP 401/517, lookup 81/117, 150 steps)
+[stats] prompt eval time =     412.31 ms /  8192 tokens (    0.05 ms per token, 19868.31 tokens per second)
+[stats]        eval time =    4829.10 ms /   632 tokens (    7.64 ms per token,   130.87 tokens per second)
+```
+
+Drafts count both MTP and lookup drafts; the mean acceptance length is tokens per verify step. The prompt line counts
+the tokens actually computed (cached prefix tokens excluded). `QE_STATS_LOG=0` turns the lines off.
+
+**Persistent log.** The server (both engines) appends its whole output, including the engine's own messages and any
+Python traceback, to `~/.cache/qengine/logs/<served-name>.log` with a timestamp per line, so the reason for a crash
+is still there after a restart (a supervisor such as llama-swap usually keeps only the current process's output).
+When the process ends, the log gets its exit status (when it can still be read) and the kernel's lines about it from
+the last minutes (OOM kill, GPU Xid). The file is rotated at 64 MB with 3 old files kept (`--log-mb`, `QE_LOG_MB`);
+`--log-file PATH` (`QE_LOG_FILE`) moves it, `--log-file ''` or `QE_LOG_FILE=0` turns it off.
+
+**One engine process per GPU.** Both engines lock every GPU they use for the lifetime of the process
+(`~/.cache/qengine/locks/gpu-<uuid>.lock`, released by the kernel also after a crash). A second engine on a card that
+is in use, a server or a tool that loads the engine, stops at start with the first one's pid and command line instead
+of both running out of GPU or host memory later. `QE_ALLOW_SHARED_GPU=1` skips the check.
+
+**Host RAM safety.** The host-RAM archive (`QE_KV_ARCHIVE_GB`, `FLASH_KV_ARCHIVE_GB`) never takes the machine below
+`MemAvailable` minus a margin of max(8 GB, 5 % of RAM) (`QE_MEM_MARGIN_GB`): pinning stops there and the archive's
+budget shrinks, with a log line (`archive: host memory low, budget capped at …`). When another process takes memory
+later, the archive gives it back (free pinned memory first, then archived conversations in eviction order) instead of
+the kernel's OOM killer ending the server. Pinning at startup that finds no host memory (for example right after a
+crash, while the old process is still being written out) is retried for up to a minute, and the log names the
+processes holding the most memory.
+
+Settings most setups change (environment variables; an empty value, e.g. a Docker Compose pass-through
+`QE_X: "${QE_X:-}"`, counts as unset and uses the default):
 
 | variable | default | meaning |
 |---|---|---|
-| `QE_MAX_SEQS` | 16 | sequence slots (conversations kept in the KV pool), up to 32 |
-| `QE_POOL_TOKENS` | auto | KV pool size in tokens (default: all free memory) |
-| `QE_RESERVE_GB` | 1.5 | VRAM left outside the KV pool; a list sets it per card, e.g. `1.5,3,1.5` (a short list repeats its last value) |
-| `QE_KV_ARCHIVE_GB` | 32 | host-RAM archive of evicted conversations (0 = off) |
+| `QE_DEVICES` (`QE_GPUS` in Docker) | all visible GPUs (Docker: `0,1,2`) | physical GPU ids to use, e.g. `0,2` |
+| `QE_MAX_SEQS` | 16 | sequence slots (conversations kept in the KV pool), up to 32; 1-4 on one card |
+| `QE_RESERVE_GB` | 1.5 | VRAM left outside the KV pool; a list sets it per card, e.g. `1.5,3,1.5` for a desktop on GPU1 (a short list repeats its last value) |
+| `QE_KV_ARCHIVE_GB` | 32 | host-RAM archive of evicted conversations (0 = off); capped at what the host can spare (see Host RAM safety) |
 | `QE_PREFIX_GB` | 8 | host RAM for pinned system-prompt prefixes |
-| `QE_P2P` | auto | 0 forces the host-memory communication path |
-| `QE_MTP_FILE` | auto | MTP head file (default: `model_mtp_ft.safetensors` if present) |
-| `QE_DRAFT_VOCAB` | 65536 | MTP draft vocabulary size (0 = full vocabulary) |
-| `QE_DEC_GEMM` | 33 | batched decode passes of at least this many rows use the W4A8 GEMM instead of the GEMV (0 = off) |
-| `QE_ADMIT_HEADROOM` | 8192 | KV tokens reserved per running sequence when admitting a new one |
-| `QE_LOOKUP` | 1 | lookup drafts from the token history (0 = off) |
+| `QE_COMM` | auto | prefill transfer path: `auto` (startup probe), `p2p`, `ce`, `host` (see [Interconnect probe](#hardware-requirements-and-limitations)) |
 
-## Qwen3.8-Flash-Next (experimental preview)
+More settings (KV pool sizing, drafts, the host-memory path) and a troubleshooting table:
+[docs/advanced.md](docs/advanced.md).
+
+## Activation steering
+
+Both engines (27B and Flash-Next) can steer the model with control vectors: a direction per layer that is added to
+the residual stream at a layer's output (`add`), or whose component is removed from it (`project`). A vector changes
+one documented trait of the replies (for example the answer language or the tone) without changing the prompt.
+
+### Loading vectors
+
+Vectors are loaded when the server starts; a vector that fails a check stops the start with the reason.
+
+| variable | meaning |
+|---|---|
+| `QE_STEER=<file.gguf>[:scale]` | one vector file (its sidecar: `<file>.json`, or `QE_STEER_META=<path>`); the optional scale replaces the sidecar's default scale. A single `QE_STEER` vector is also the default vector |
+| `QE_STEER_DIR=<dir>` | every `*.gguf` in the directory, each with its sidecar; vector names must be unique |
+| `QE_STEER_DEFAULT=<name>` | the vector applied to requests that have no `steering` field (default: none, requests run unsteered) |
+
+```bash
+QE_STEER_DIR=/path/to/vectors server/run.sh 8080
+```
+
+The log shows one line per vector (`steering: <file>, mode=…, layers lo..hi …`). Without these variables nothing
+is loaded and the engine runs exactly as without the feature.
+
+### Vector format
+
+A vector is two files:
+
+- **`<name>.gguf`**: a llama.cpp control-vector file: GGUF version 3, `general.architecture = "controlvector"`,
+  `controlvector.layer_count` = the number of directions, and one F32 tensor `direction.<L>` of shape
+  `[hidden_size]` per layer `L` (a contiguous range of layers; 27B: hidden size 5120, layers 0..63; Flash-Next:
+  2560, layers 0..47). `direction.L` acts at the output of layer `L`.
+- **`<name>.json`** (the sidecar): required fields
+  - `direction`: how the vector was measured;
+  - `effects.intended`: the behavior change it is meant to cause;
+  - `mode`: `"add"` or `"project"` (the default mode).
+
+  Optional fields: `name` (default: the file name), `description`, `scale` (default 1), `layer_range` `[lo, hi]`
+  and `per_layer_strength` `{"L": alpha}` (defaults of the default mode), `modes` (`{"<other mode>": {"layer_range",
+  "scale", "per_layer_strength"}}`: the other mode's defaults; else all layers of the file, scale 1, strength 1),
+  `hidden_size`, `compatibility.model` (checkpoint directory name) and `vector_file_sha256` (checked when present),
+  `dir` (only `"per-layer"`).
+
+The modes, per row and per layer `L` in the selected range, with `h` the residual after layer `L`:
+
+- `add`: `h ← h + scale · alpha_L · v_L`;
+- `project`: `h ← h − scale · alpha_L · (h · v̂_L) v̂_L` with `v̂_L` the unit direction (`scale` 1 removes the
+  component completely).
+
+The engine refuses a file with another architecture or GGUF version, a wrong shape or dtype, non-finite values,
+missing or repeated layers, a missing sidecar or a sidecar without `direction` / `effects.intended`, an unknown mode,
+a negative project strength, a sha256 mismatch, or a vector measured on another checkpoint.
+
+### Per-request selection
+
+Every request of the OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) API may carry a `steering`
+field; at most one vector is active per request:
+
+```json
+"steering": "french"
+"steering": {"vector": "french", "scale": 0.5}
+"steering": {"vector": "french", "mode": "project"}
+"steering": {"vector": "french", "mode": "add", "scale": 0.5, "layers": [2, 8]}
+"steering": false
+```
+
+- Without the field (or `true`), the server default (`QE_STEER_DEFAULT`) applies; `false` turns steering off.
+- `scale` multiplies the chosen mode's default scale (default 1). `mode` overrides the default mode; without
+  `layers`, the chosen mode's default range applies. `layers` (`[lo, hi]`, inclusive) must lie within the layers
+  stored in the file.
+- An unknown vector name (the reply lists the loaded ones), a bad mode, a layer range outside the file or reversed,
+  or an unknown field is answered with HTTP 400 and the reason.
+- `GET /v1/steering` lists the loaded vectors: name, description, intended effect, the default mode / layers /
+  scale, the layers in the file (`file_layers`) and the default layers and scale of each mode (`modes`).
+
+Requests with different vectors, modes, layers or scales are batched together: every sequence uses its own
+settings, and a request without steering gives the same tokens as on a server without vectors. The MTP draft head
+is not steered (drafts are verified by the steered model).
+
+### Included vector (Flash-Next)
+
+Since 1.3.1, QEngine ships one vector for Qwen3.8-Flash-Next, **off by default**: `vectors/refusal_projection.gguf` with its
+sidecar `vectors/refusal_projection.json` (`project` mode, layers 8-33). It projects a refusal direction out of the
+residual stream, so the model declines far fewer requests.
+
+- Removing refusals removes a safety behaviour of the model. You are responsible for what the model outputs with it.
+- It shifts the model's predictions slightly on ordinary text as well. All published numbers are measured with
+  steering off.
+
+Turn it on:
+
+- **Docker:** `QE_STEERING` picks what is loaded and the default vector:
+
+  | `QE_STEERING` | effect |
+  |---|---|
+  | `0` (default) | nothing is loaded: the server behaves exactly as one without vectors |
+  | `1` | the included `refusal_projection` is the default of every request |
+  | `<name>` | the vector of that name is the default of every request (included or your own) |
+
+  With any value but `0`, the included vectors and your own vectors are all loaded, so a request can pick any of them
+  with `"steering": "<name>"` or turn steering off with `"steering": false`; `GET /v1/steering` lists them. Your own
+  vectors: mount a directory at `/vectors` (read-only) holding each `*.gguf` with its sidecar `.json` (the format
+  above). A mounted vector with the same name as an included one replaces it (the log says so). A `<name>` that is
+  not loaded stops the container at start with a message listing the available names. On the 27B the included
+  vector is not loaded (it is for Flash-Next): `QE_STEERING=1` logs a message and runs without a default vector.
+
+  ```bash
+  docker run -d --name qengine-flash --gpus all --ipc=host --ulimit memlock=-1 \
+    -p 8080:8080 -p 127.0.0.1:9393:9393 \
+    -v /path/to/models:/app/models:ro -v qengine-cache:/root/.cache/qengine \
+    -v /path/to/vectors:/vectors:ro \
+    -e QE_MODEL=/app/models/Qwen3.8-Flash-Next-QE-INT4 -e QE_STEERING=1 \
+    ghcr.io/bpx03/qengine:latest
+  ```
+
+  The `/vectors` mount is only needed for your own vectors; with it, `-e QE_STEERING=<name>` makes one of them the
+  default.
+
+  `docker-compose.yml`: `QE_STEERING=1 docker compose up -d` (or `QE_STEERING=<name>`); for your own vectors,
+  uncomment the `/vectors` volume line and set `QE_VECTORS_DIR=/path/to/vectors`.
+- **From source:**
+
+  ```bash
+  QE_STEER=vectors/refusal_projection.gguf QE_STEER_DEFAULT=refusal_projection \
+    server/run.sh 8080 --model models/Qwen3.8-Flash-Next-QE-INT4
+  ```
+
+  Without `QE_STEER_DEFAULT` the vector is loaded but only requests with `"steering": "refusal_projection"` use it.
+
+Credit: the vector comes from [sergqwer/Strata-pr](https://github.com/sergqwer/Strata-pr) (commit 841f8c9,
+`data/experimental-speed-projection`), building on [Niko1221/Strata](https://github.com/Niko1221/Strata). Thanks
+to both.
+That repository is MIT-licensed; the vector itself is derived from the model's activations and falls under the
+model's license (Qwen Community License 1.0).
+
+### Notes
+
+- **KV reuse is per steering setting.** Cached prefixes, checkpoints, the RAM archive and shared prefixes are kept
+  per (vector, mode, layers, scale): a request never reuses KV computed with a different steering setting. Changing
+  the steering in the middle of a conversation therefore recomputes the whole prompt once (a fresh KV cache for
+  that setting); later turns with the same setting reuse it again. Steered conversations are not written to the
+  disk cache.
+- **A vector belongs to one checkpoint.** Directions are measured on the residual stream of a specific checkpoint
+  and are meaningless for another one: the engine checks the hidden size, the layer range and, when the sidecar
+  names it, the checkpoint (`compatibility.model` against the model directory name; `QE_STEER_MODEL_CHECK=0` skips
+  the name check). A 27B vector cannot be used with Flash-Next or the reverse; keep one vector directory per model.
+- Large `add` scales (or many layers at once) degrade the text; `project` is safe over wide ranges with scale ≤ 1.
+
+## Qwen3.8-Flash-Next
 
 The repository also contains a second engine, for **Qwen3.8-Flash-Next** (the INT4 AutoRound checkpoint by Intel):
 `src/flash/`, built as `build/libqflash.so` (server) and `build/flash_run` (command-line runner). The same server
 serves both models; it detects the model from `config.json` and picks the engine library, served name, MTP depth and
 chat-history defaults.
 
-> **Experimental preview.** Tested on one machine (3× RTX 3090 with P2P), no quality benchmark yet; up to 16
-> requests run at once. See [Known limitations](#known-limitations). Interfaces, defaults and numbers may change
-> before a release.
+> Tested on one machine (3× RTX 3090 with P2P, and 2 of its cards), no quality benchmark yet; up to 16 requests run
+> at once. See [Known limitations](#known-limitations).
+
+`tools/quant_int8.py` can create an experimental QFN INT8 checkpoint for inspection. Current QEngine cannot load QFN
+INT8 expert weights; do not point `QE_MODEL` at this output. The supported Flash-Next checkpoint remains Intel AutoRound INT4.
+
+For conversion, `--dev cuda` distributes bounded row blocks across all visible GPUs; `--dev cuda:0` pins work to one GPU.
 
 What the engine does for this model (48 layers: 36 Gated DeltaNet + 12 sparse-attention layers, 512 routed experts
 with top-10 + a shared expert, 4-stream hyper-connections, a per-layer n-gram embedding table):
 
-- experts split across the three cards in 128-wide groups (weighted 176/160/176, so the middle card can drive a
-  desktop), INT4 expert GEMV/GEMM; dense parts INT4 (RTN, group 128) or INT8 (QSA attention, lm_head, converted at load);
+- experts split across the cards (3 or 2) in 128-wide groups (on 3 cards weighted 176/160/176, so the middle card
+  can drive a desktop; on 2 cards evenly, `--split` sets one weight per card), INT4 expert GEMV/GEMM; dense parts INT4 (RTN, group 128) or INT8 (QSA attention, lm_head, converted at load);
 - an expert cache: the least-used expert groups live in pinned host memory and are copied into a part of the KV
   pool while they are hot;
-- attention KV in FP8, split by position over the three cards, with the indexer's top-512 block selection beyond 2K
+- attention KV in FP8, split by position over the cards, with the indexer's top-512 block selection beyond 2K
   tokens; 262K context;
 - MTP drafts (k = 3) plus lookup drafts from the conversation history, steps launched ahead, CUDA graphs;
-- 16 sequence slots by default (the maximum) with batched decoding (grouped expert GEMMs from 9 rows), up to two prompts
-  prefilled in flight, prompt-prefix reuse, checkpoints and a host-RAM archive of conversations;
-- stop sequences and structured output (JSON schema) natively, like the 27B engine.
+- 16 sequence slots by default (the maximum) with batched decoding (grouped expert GEMMs from 9 rows); prompts that
+  arrive together share prefill batches (the expert weights are read once for all of them), so the time to first token
+  does not grow by a full prefill pass per queued request; prompt-prefix reuse, checkpoints and a host-RAM archive of
+  conversations;
+- stop sequences and structured output (JSON schema) natively, like the 27B engine;
+- image input (`--vision 1`, see [Image input](#image-input-flash-next));
+- the KV pool under pressure works like the 27B one: when the running conversations do not fit, the one with the
+  lowest priority (then the most recently admitted) is paused, its KV goes to the RAM archive and its stream pauses
+  without an end token; it resumes exactly where it stopped as soon as the others keep their headroom. A reply ends
+  early only when a single conversation is larger than the pool.
 
 ### Hardware and host memory
 
-- **3× RTX 3090 with GPU P2P** (the patched driver described above). This is the only configuration tested; two or
-  one card are not supported yet, and the path without P2P has not been tested with this model.
+- **3× or 2× RTX 3090 (24 GB) with GPU P2P** (the patched driver described above). One card is not supported. The
+  number of cards comes from the visible GPUs: `QE_DEVICES=0,2 server/run.sh 8080 --model …` runs on GPUs 0 and 2
+  (`build/flash_run` uses every GPU in `CUDA_VISIBLE_DEVICES`). Without P2P the engine uses the copy-engine or
+  host-staged transfer path (see [Interconnect probe](#hardware-requirements-and-limitations)).
+- **2 cards**: about half of the expert groups do not fit in VRAM and stay in pinned host memory, about 15 GB per card
+  (30 GB together), read over PCIe or copied into the expert cache when hot. Host RAM with 2 cards: about 85 GB
+  with the archive off, about 130 GB with the defaults. On 2 cards long prompts are copied in large batches through a
+  staging ring, so the host-backed experts cost little prefill speed (a 90K prompt at about 5.4K tok/s); decode with
+  many concurrent requests reads more of them over PCIe. Numbers: see [Numbers](#numbers-131-october-30-2026).
+  Next-token KL against the 3-card engine 9.1e-5 (within its run-to-run noise).
 - **Host RAM**: by default the n-gram embedding table is pinned in host memory, 51.8 GB in its INT8 form (102.4 GB as
   BF16); together with the host-resident expert groups and the embeddings that is **about 64 GB with the archive
   off** (`FLASH_KV_ARCHIVE_GB=0`). The conversation archive (default `FLASH_KV_ARCHIVE_GB=48`) adds up to its size, so
-  plan for **about 110 GB** with the defaults, or about 80 GB with `FLASH_KV_ARCHIVE_GB=16`.
+  plan for **about 110 GB** with the defaults (plus up to 8 GB of pinned system prompts, `FLASH_PREFIX_GB`, as
+  agent kinds appear), or about 80 GB with `FLASH_KV_ARCHIVE_GB=16`. The archive is pinned
+  host memory: set `FLASH_KV_ARCHIVE_GB` to what is free after about 64 GB for the engine itself (a tmpfs `/tmp`
+  also takes RAM). A budget larger than that is safe but not used: the archive stops at `MemAvailable` minus a
+  margin and gives memory back when other programs need it (see Host RAM safety).
 - **Low-RAM machines: disk mode** (`FLASH_NGRAM_PIN=0`, INT8 table only). The table is not pinned: it stays in the
   file mapping, and each step a host thread copies the rows it needs (from the page cache, or from disk on a miss)
   into a small pinned buffer. It needs the NVIDIA open kernel modules (the startup check asks for pageable-memory
@@ -238,6 +569,61 @@ with top-10 + a shared expert, 4-stream hyper-connections, a per-layer n-gram em
   table and the numbers move toward the warm row.
 - **Disk**: the ready-to-run directory from Hugging Face is about 128 GB (incl. the 52 GB INT8 n-gram table). Building
   it yourself needs the 169 GB Intel download; the converted directory is about 67 GB plus 52 GB for the INT8 table.
+
+### KV cache in host RAM (opt-in)
+
+By default the attention KV of all conversations shares one VRAM pool of 262,144 tokens. With `FLASH_KV=ram` the
+K/V rows of the 12 sparse-attention layers and the MTP layer live in pinned host RAM instead, and VRAM keeps the
+indexer keys of every position plus a cache of recently used KV blocks. The blocks the indexer selects that are not
+in the cache are copied from host RAM inside the step (the selection changes little from step to step). Output is
+bit-identical to the VRAM pool. The pool then holds as many tokens as you give it RAM, so many long conversations
+stay resident at once; one conversation is limited to the model context (262,144 tokens) unless you turn on the
+[1M-token context](docs/advanced.md#context-up-to-1m-tokens-yarn-opt-in) (`--max-ctx 1M`, YaRN).
+
+Turn it on with `FLASH_KV=ram`; `FLASH_KV_RAM_TOKENS` (default `1M`, accepts `K` / `M` / `G`, e.g. `10M`) sizes the
+pool of all conversations together (see the [settings table](#settings)). The VRAM block cache follows the running conversations:
+up to 886 MB per card, only while long contexts run; the rest stays with the expert cache (`FLASH_KV_CACHE_BLOCKS`, see
+[docs/advanced.md](docs/advanced.md)).
+
+Host RAM is 13,520 bytes per token for the whole machine, on 3 or 2 cards alike, so about 74K tokens per GB.
+It is pinned at start (`FLASH_KV_RAM_LAZY=1` pins it as the conversations grow, in 443 MB slabs per card). The
+startup log prints what the setting means (`KV in RAM: 1.00M tokens = ~13.5 GB pinned ...`). If the
+requested size does not fit under `MemAvailable` minus the safety margin, the pool is capped with a log line.
+
+| `FLASH_KV_RAM_TOKENS` | host RAM (all cards) | VRAM per card for indexer keys, 3 cards / 2 cards |
+|---:|---:|---:|
+| 1M | 13.5 GB | 277 / 416 MB |
+| 4M | 54 GB | 1.1 / 1.7 GB |
+| 10M | 135 GB | 2.8 / 4.2 GB |
+
+The unused part of the indexer-key memory is lent to the expert cache, but it is reserved at start: with 10M on 3
+cards, the 2.8 GB per card come out of the resident experts and a 32K prompt took 11 % longer. The conversation
+archive (`FLASH_KV_ARCHIVE_GB`) is separate and draws on the same free memory.
+
+Measured on 3x RTX 3090 (October 28, 2026), `FLASH_KV=ram` with 1M tokens against the VRAM pool:
+
+- 4 agent conversations of 128K each, then rounds where all 4 send a follow-up at once: 2.5 s instead of 3.5 s per
+  round; time to first token 0.2-0.4 s instead of 1.0-1.3 s (with the VRAM pool only 2 of them fit and the others
+  come back from the archive);
+- 8 agent conversations of 64K each: 3.2-4.7 s instead of 4.3-4.7 s per round;
+- a 250K prompt arriving next to 8 decoding streams: started at once and answered in 102 s, against 166 s of
+  waiting for room; the 8 streams kept the same speed;
+- agent c=8 with short prompts (October 29, 3 runs each): 818 tok/s against 926 tok/s, about 12 % lower: the
+  block cache and the indexer keys take VRAM from the resident experts;
+- one conversation at 32K: decode step 1.2 % slower, prompt 2-3 % slower.
+
+Measured again on 1.3.1 (October 30, 2026), 4 agent conversations of ~64K tokens each, then 3 rounds where all 4
+send a follow-up at once (512 tokens each, the whole history re-sent):
+
+| | output tok/s in the follow-up rounds, `vram` → `ram` | time to first token of a follow-up, `vram` → `ram` |
+|---|---:|---:|
+| 3× RTX 3090 | 455 → 580 | 0.48 → 0.24 s |
+| 2× RTX 3090 | 233 → 332 | 0.90 → 0.40 s |
+
+Stability: 10 of 10 runs with 8 agent conversations of 64K each (built one by one, then two rounds where all 8
+send a follow-up at once) completed every request without an error. Not the default, because of the lower throughput
+with many short requests above; use `FLASH_KV=ram` when long conversations matter more than short-request
+throughput.
 
 ### Model files
 
@@ -299,66 +685,118 @@ FLASH_EC_MARGIN_MB=256,2048,256 server/run.sh 8080 --model models/Qwen3.8-Flash-
 build/flash_run --model models/Qwen3.8-Flash-Next-QE-INT4 --ids @prompt.ids --gen 256 --k 3     # runner (token ids)
 ```
 
-| variable | default | meaning |
+### Settings
+
+The settings a Flash-Next setup usually needs; everything else has a measured default. An empty value counts as unset.
+
+| setting | default | what it does |
 |---|---|---|
-| `FLASH_EC_MARGIN_MB` | 256 | VRAM per card left free next to the expert cache; a list sets it per card (`256,2048,256` for a desktop GPU1) |
-| `FLASH_NGRAM` | auto | `int8` when `ngram_int8.safetensors` exists, else `bf16`; set either to force it |
-| `FLASH_KV_ARCHIVE_GB` | 48 | host-RAM archive of conversations (0 = off) |
-| `FLASH_NGRAM_PIN` | 1 | 0: disk mode, the n-gram table read through the file mapping instead of pinned (see above) |
-| `FLASH_MAX_SEQS` | 16 | sequence slots (1..16); lower it to free VRAM for the expert cache on a single-user setup |
-| `FLASH_MAX_PREFILLS` | 2 | prompts prefilled in flight (a short prompt can run between the chunks of a long one) |
-| `FLASH_PFB` | 2048 | rows of one prefill expert (MoE) batch; the server sends 2048-token chunks (`--prefill-chunk`) |
-| `FLASH_PF_STAGE` | 1 | prefill batches of ≥ 2048 rows get the cold expert groups of the layer two ahead copied to the GPU by the copy engine while the current layers compute (0 = off: read over PCIe from the kernels; 2 = experimental buffer lent by the expert cache) |
-| `FLASH_MOE_GU2` | 1 | prefill expert gate/up kernel that stages each job's token rows once in shared memory (0 = the previous kernel) |
-| `FLASH_X16_SEL` | 1 | prefill attention exchanges between cards in fp16 also for long prompts (block selection on) |
-| `FLASH_HCSP` | 1 | prefill: each card runs the hyper-connection reads only on the rows it owns in the all-reduce and gathers the results (0 = off: all rows on every card) |
-| `FLASH_CKPT_MIN` | 512 | a conversation gets a checkpoint where it diverges from a cached one at least this many tokens in (prefix reuse across conversations) |
-| `FLASH_LOOKUP` | 1 | lookup drafts from the history (0 = off) |
-| `FLASH_DETERMINISTIC` | 0 | 1: fixed-order reductions in prefill (reproducible runs) |
-| `FLASH_GUARD` | 1 | non-finite values reaching the output head stop the process with a message (2: log only, 0: off) |
+| `server/run.sh <port>` | – | starts the server on `127.0.0.1:<port>` (OpenAI + Anthropic API); add `--model <dir>` for Flash-Next |
+| `QE_DEVICES` (`QE_GPUS` in Docker) | all visible GPUs (Docker: `0,1,2`) | physical GPU ids, 3 or 2 cards, e.g. `QE_DEVICES=0,2` |
+| `--vision 1` | off | image input (encoder on the last GPU, ~0.6 GB of VRAM there; Docker: the `vision` image), see [Image input](#image-input-flash-next) |
+| `FLASH_KV` | `vram` | where the attention KV of all conversations lives: `vram` (one pool of 262,144 tokens) or `ram` (pinned host RAM, bit-identical output; for many long conversations at once), see [KV cache in host RAM](#kv-cache-in-host-ram-opt-in) |
+| `FLASH_KV_RAM_TOKENS` | `1M` | with `FLASH_KV=ram`: tokens of all conversations together; about 74K tokens per GB of host RAM (1M = 13.5 GB); accepts `K` / `M` / `G` |
+| `--max-ctx` | `262144` | tokens per conversation. Flash-Next above 262,144 (`512K`, `1M` = 1,048,576) turns on YaRN RoPE scaling (the model card's long-context setting) and needs `FLASH_KV=ram`; the default stays the native RoPE. See [docs/advanced.md](docs/advanced.md#context-up-to-1m-tokens-yarn-opt-in) |
+| `FLASH_MAX_SEQS` | 16 | sequence slots (conversations served at once, 1..16); lower it to free VRAM for the expert cache on a single-user setup |
+| `FLASH_KV_ARCHIVE_GB` | 48 | host-RAM archive of conversations (0 = off). When it is full, finished and normal conversations go first (least recently used); the main agent thread gives back its newest part first and keeps a prefix it resumes from. Capped at what the host can spare (see Host RAM safety) |
+| `FLASH_EC_MARGIN_MB` | 256 | VRAM per card left free next to the expert cache; a list sets it per card, e.g. `256,2048,256` when GPU1 drives a desktop. CUDA graphs of new conversation shapes grow into it; when one does not fit, the engine drops its cached graphs and retries, and if that fails runs the step without a graph instead of stopping, so the default works for few-slot setups too. GPU memory that the archive's and pinned prompts' host memory needs after start (`FLASH_PIN_VRAM_MB_PER_GB`, 2 MB per GB on every card, up to 112 MB with the defaults) is kept out of the expert cache in addition to this margin |
+| `FLASH_COMM` | `auto` | prefill transfers between the cards: `auto` (startup probe, see [Interconnect probe](#hardware-requirements-and-limitations)), `p2p`, `pull` / `push` (P2P with SM loads by the receiver / SM stores by the sender on every pair), `ce` (copy engine), `host` (through pinned host memory); decode unchanged |
+| `FLASH_RUN_TIMEOUT_S` | 120 | an engine step that has not finished after this many seconds (a GPU or driver stall) ends the process with a message that names the step and the card; exit code 75, so Docker (`--restart`) or systemd restarts it. `0` = off |
+| `QE_HANG_S` | 180 | the server's own watchdog: no scheduler progress for this long writes the Python and native stacks to the log, ends the open requests with an error and exits (75). `kill -USR1 <pid>` writes the Python stacks at any time. `0` = off |
+| `QE_CORE_DUMP` | 0 | `1` keeps core dumps of a crashed server. Off by default: the core of a process with tens of GB of pinned host memory took minutes to write and kept the GPUs busy meanwhile; a crash prints native and Python stacks to the log either way |
+| `QE_STEERING` (Docker) | 0 | `1`: the [included steering vector](#included-vector-flash-next) `refusal_projection` is the default of every request; `<name>`: that vector (included or mounted at `/vectors`) is the default; any value but 0 loads all of them (a request picks one with `"steering": "<name>"` or sends `"steering": false`); 0 loads nothing |
+| `FLASH_PFB_BIG` | 8192 on 2 cards, 4096 on 3 | rows of a large prefill batch (used when nothing else decodes). On 2 cards the rows past 4096 share memory with the unused end of the KV cache, so decode keeps its expert residency: long prompts prefill faster (server 10K +5 %, 90K +4 %) at unchanged decode. `4096` is the old default, `0` turns large batches off. See [docs/advanced.md](docs/advanced.md#large-prefill-batches-flash_pfb_big) |
 
-### Numbers (experimental preview, October 24–25, 2026)
+More settings (KV block cache, prefill sharing, n-gram table, lookup drafts, deterministic runs, image encoder) and a
+troubleshooting table (P2P data check, non-finite output guard, out-of-memory log lines):
+[docs/advanced.md](docs/advanced.md).
 
-Measured on 3× RTX 3090 with P2P; each paragraph says which build and which tool.
+### Image input (Flash-Next)
 
-**Server benchmark, October 24, 2026** (build before the prefill work of October 25): `bench/serving_suite.py` (T 0.7,
-thinking off, ignore EOS), `FLASH_MAX_SEQS=16`. Output tok/s:
+`server/run.sh 8080 --model models/Qwen3.8-Flash-Next-QE-INT4 --vision 1` accepts images in OpenAI (`image_url`,
+data URLs or http(s)) and Anthropic (`image` blocks) messages, as for the 27B model. Flash-Next has the same
+27-block vision tower as the 27B model; only its output (2560 wide) differs.
 
-| scenario (input / output tokens) | c=1 | c=8 | c=16 | c=32 |
+- **Where it runs**: the ViT runs in PyTorch on the last GPU (`--vision-device` to change it), fp16 matrix products
+  with an fp32 residual stream. The weights of its 27 blocks stay in pinned host memory (~0.8 GB) and are copied to
+  the GPU block by block while the previous block computes, so the GPU keeps only ~0.65 GB for the encoder (its
+  buffers for the largest image, `--max-image-pixels`, default 4.2 MPix = 4,096 image tokens) and the expert cache
+  loses ~0.6 GB on that card. A 1600×900 screenshot (1,400 image tokens) is encoded in about 0.14 s on the GPU
+  (0.19 s with decoding and resizing). The same image repeated in a conversation is encoded once (cache in RAM).
+- **Positions**: image tokens get the model's 3-D (time, height, width) M-RoPE positions in all 12 sparse-attention
+  layers, their indexer and the MTP layer; the text after an image continues from the shifted position. The n-gram
+  embedding table sees `<|image_pad|>` for image tokens, as in the reference implementation. Image tokens take part
+  in prompt-prefix reuse, checkpoints and the RAM archive, keyed on the image content; MTP and lookup drafts,
+  batching with text requests, preemption and the output-head guard work unchanged.
+- **Measured** (3× RTX 3090, October 28, 2026): encoder output against Hugging Face transformers in fp32, per token
+  cosine min 0.996 / mean 0.99998 (HF's own bf16 run: 0.73 / 0.9966); a 1,437-token prompt with that screenshot
+  reaches its first token in about 0.7 s; agent c=8 output with `--vision 1` 536 tok/s against 537 tok/s without it
+  (same benchmark setup, single runs). Text output is unchanged by the feature (deterministic checksum identical).
+- **Settings**: the encoder's precision, weight streaming and image cache can be changed, see
+  [docs/advanced.md](docs/advanced.md#image-input). A non-finite fp16 output (not seen in testing) is re-encoded in
+  bf16 automatically.
+
+### Numbers (1.3.1, October 30, 2026)
+
+Measured during the 1.3.1 release validation on one machine: 3× RTX 3090 (24 GB, PCIe 4.0 x16, P2P); "2 GPUs" are two
+of its cards. QEngine runs with its defaults. The other engines ran on the same machine with the same GPU settings,
+each in its best known configuration for this model on these cards: **Strata 0.2.7** (UD-Q4_K_XL GGUF, its own tuned
+preset per GPU count, at most 8 requests at once) and **bucko-vllm v0.5.0** (a vLLM build for 2× RTX 3090, tensor
+parallel 2, one request at a time by design; best of its two published profiles per point). Single-stream decode and
+prefill: club-3090 `scripts/bench.sh` (thinking off); agents: `vllm bench serve`, ~500-token real-text prompts, 2000
+output tokens; long conversations: 4 conversations of ~64K tokens, then rounds where all 4 send a follow-up at once.
+
+| tok/s, higher is better | 3 GPUs: QEngine | 3 GPUs: Strata | 2 GPUs: QEngine | 2 GPUs: Strata | 2 GPUs: bucko-vllm |
+|---|---:|---:|---:|---:|---:|
+| single-stream decode, narrative | 307 | 110 | 210 | 102 | 99 |
+| single-stream decode, code | 388 | 144 | 248 | 112 | 113 |
+| prefill, 10K prompt | 5,960 | 2,251 | 3,760 | 1,956 | 2,903 |
+| prefill, 90K prompt | 6,410 | 5,054 | 5,179 ¹ | 3,692 | 4,002 |
+| agents, 8 concurrent (output) | 941 | 166 | 390 | 121 | 94 |
+| agents, 16 concurrent (output) | 1,104 | 188 ² | 468 | 129 ² | – ³ |
+| 4 × 64K conversations, follow-up rounds (output) | 580 ⁴ | 99 | 332 ⁴ | 74 | 23 |
+
+¹ After the final 2-GPU prefill changes of 1.3.1 (same harness); 4,190 tok/s in the validation run before them.
+² At most 8 requests run at once. ³ One request at a time. ⁴ `FLASH_KV=ram` (455 / 233 tok/s with the default
+`FLASH_KV=vram`, see [KV cache in host RAM](#kv-cache-in-host-ram-opt-in)).
+
+**Requests that arrive together** share prefill batches since 1.3.1. Burst of N simultaneous requests with distinct
+prompts, prefill throughput until the last first token and the slowest time to first token, one prompt per batch →
+shared batches:
+
+| burst | 3 GPUs: prefill tok/s | 3 GPUs: slowest TTFT | 2 GPUs: prefill tok/s | 2 GPUs: slowest TTFT |
 |---|---:|---:|---:|---:|
-| short (1024 / 512) | 270 | 643 | 719 | 723 |
-| agent (500 / 2000) | 344 | 867 | 1,084 | 1,091 |
-| ShareGPT | 256 | 618 | 688 | 734 |
+| 4 × 1K tokens | 4,816 → 7,311 | 0.87 → 0.57 s | 2,211 → 5,169 | 1.89 → 0.81 s |
+| 8 × 1K tokens | 4,246 → 6,269 | 1.97 → 1.33 s | 1,961 → 3,360 | 4.26 → 2.48 s |
+| 8 × 16K tokens | 5,850 → 6,080 | 21.9 → 21.1 s | 3,061 → 4,434 | 41.9 → 28.9 s |
 
-Prefill of a single prompt in the same run: 4,261 / 3,918 / 3,220 tok/s at 1K / 32K / 200K tokens.
+With 8 concurrent agents on 2 GPUs the median time to first token went from 1.10 to 0.66 s (p90 3.9 → 0.8 s) at the
+same decode speed.
 
-**Server prefill, October 25** (single prompt, after copy-engine staging of cold expert groups and 2048-row expert
-batches, `FLASH_PF_STAGE`, `FLASH_PFB`): 1K 3,634, 8K 3,965, 32K 3,996, 100K 3,800 tok/s; with sequence-parallel
-hyper-connections (`FLASH_HCSP`) added: 8K 4,365, 100K 4,130 tok/s.
-
-**Engine only, October 25** (`flash_run`, 16 slots, fresh engine, time to prefill one prompt; this release's code, with
-`FLASH_MOE_GU2`, 512-row prefill chunks and `FLASH_X16_SEL`): 8K 1.83 s (4.47K tok/s), 26K 5.62 s (4.68K tok/s),
-100K 21.8 s (4.58K tok/s).
-
-**Server check, October 25** (build with `FLASH_CKPT_MIN=512`): short c=1 312 tok/s, agent c=8 939 tok/s; the chat
-goodput test (1024-token shared prefix, target TTFT 3 s and TPOT 50 ms) met the target for 100% of requests at
-1 request/s and 34% at 2 requests/s. Single-stream decode varies with how well the drafts hit: the agent c=1 point
-measured 344–494 tok/s across runs.
+**Slow links between the cards.** Two cards whose link carries only 3.3 GB/s per direction (PCIe Gen2 x8 class,
+emulated on our cards with the copy-engine path): prefill 4.1K tok/s at 10K and 4.5K tok/s at 90K tokens, against
+2.7K / 2.6K before the 1.3.1 link and prefill work.
 
 ### Known limitations
 
-- No image input, no two- or one-GPU mode yet.
+- `FLASH_KV=ram` (KV in host RAM) is opt-in: it costs about 12 % of the agent throughput with many short requests,
+  and large pools reserve VRAM for indexer keys (see [KV cache in host RAM](#kv-cache-in-host-ram-opt-in)).
+- No one-GPU mode. Image input: no vision quality benchmark yet. Against an fp32 reference of the whole model, the
+  next-token distributions after an image prompt differ more than after a text prompt (mean KL 0.014 vs 0.003 over
+  33 positions), while the image positions match the reference; video input is not supported.
 - **At most 16 sequence slots**: beyond 16 concurrent requests the rest wait in the server's queue.
 - No quality benchmark yet. Checked so far: the INT8 n-gram table against BF16 (next-token KL on 72 held-out
   prompts below the engine's run-to-run noise, same greedy agreement and MTP acceptance as BF16, needles found at
   5K-200K tokens) and a garbage-output soak (about 4,000 requests, 33M prompt tokens, no bad reply).
-- Greedy output is not bit-reproducible across a prompt-cache hit and a miss, or between single and batched lookup
-  steps: the paths use different kernels and split at near-ties. Use `FLASH_DETERMINISTIC=1` with lookup off for
-  reproducible runs of one conversation.
-- One engine process per set of GPUs: a second engine on the same cards fails at start for lack of memory.
+- Greedy output is not bit-reproducible across a prompt-cache hit and a miss, between single and batched lookup
+  steps, or (for short prompts) between a prompt prefilled alone and one that shared a prefill batch: the paths use
+  different kernels and split at near-ties. Use `FLASH_DETERMINISTIC=1` with `FLASH_LOOKUP=0` for reproducible runs of
+  one conversation.
+- One engine process per set of GPUs: a second engine on the same cards is refused at start (see One engine process
+  per GPU).
 - In testing, one run produced all-zero tokens; it overlapped a second engine process that was being killed on the
   same GPUs and could not be reproduced (VRAM and P2P contention tests passed). The output-head guard
-  (`FLASH_GUARD=1`, default) now stops the process with an error instead of emitting such tokens.
+  (`FLASH_GUARD=1`, default) now fails such a request with an error instead of emitting its tokens.
 
 ## Run with Docker
 
@@ -373,18 +811,20 @@ host driver, not on the image): check for the `P2P:` line in the startup log.
 ### Prebuilt image
 
 ```bash
-docker pull ghcr.io/bpx03/qengine:latest          # ~0.27 GB, no image input
+docker pull ghcr.io/bpx03/qengine:latest          # ~0.3 GB, no image input
 docker pull ghcr.io/bpx03/qengine:vision          # ~3 GB, with the vision encoder (torch)
 ```
 
-Tags: `latest` / `1.2` / `sha-<commit>` and `vision` / `1.2-vision` / `sha-<commit>-vision`. Use
-`ghcr.io/bpx03/qengine:latest` in place of `qengine` in the commands below, or build the image yourself.
+Tags: `latest` / `1.3.3.1` and `vision` / `1.3.3.1-vision`, built from `main` (1.3.3.1; both engine libraries, so the same
+image serves Qwen3.8-27B and Qwen3.8-Flash-Next). Earlier releases stay available under their version tags (e.g.
+`1.3` / `1.3-vision`).
+Use `ghcr.io/bpx03/qengine:latest` in place of `qengine` in the commands below, or build the image yourself.
 
 ### Build
 
 ```bash
 docker build -t qengine .                       # with vision (--vision 1): includes PyTorch, ~3 GB compressed
-docker build -t qengine --build-arg VISION=0 .  # text only, no PyTorch: ~0.27 GB compressed
+docker build -t qengine --build-arg VISION=0 .  # text only, no PyTorch: ~0.3 GB
 ```
 
 ### Run
@@ -406,10 +846,10 @@ docker compose logs -f
 
 - Anything after the image name (or `QE_EXTRA_ARGS`) is passed to `server/app.py`, e.g. `--think 0`, `--vision 1`, `--max-ctx 131072`.
 - `QE_GPUS` selects the GPUs (ids as the host numbers them with `--gpus all`), default `0,1,2`.
-  `-e QE_GPUS=0,2` runs tensor parallel 2 on GPUs 0 and 2. Three GPUs is the tuned and tested
-  configuration; other counts start with a warning.
-- The `qengine-cache` volume keeps the GEMM tune table, the KV split and the stats between
-  restarts. Without it every start tunes the GEMMs again.
+  `-e QE_GPUS=0,2` runs tensor parallel 2 on GPUs 0 and 2. Three GPUs is the tuned configuration; both
+  models also run on two (Flash-Next: see its hardware notes); other counts start with a warning.
+- The `qengine-cache` volume keeps the GEMM tune table, the KV split, the stats and the downloaded 27B release
+  assets between restarts. Without it every start tunes the GEMMs again (and downloads the assets again).
 - `--ipc=host` and `--ulimit memlock=-1`: the engine pins a large host-memory KV archive.
 - SELinux hosts (Fedora, RHEL): add `--security-opt label=disable` (Compose does) so the container
   can read the bind-mounted model without relabelling it.
@@ -418,27 +858,28 @@ docker compose logs -f
 Check that it is up:
 
 ```bash
-docker logs qengine | grep -E "P2P|KV pool"
+docker logs qengine | grep -E "P2P|KV pool|\[comm\]"
 curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"qwen3.8-27b-qengine","messages":[{"role":"user","content":"Hi"}]}'
 ```
 
 Performance in the container matches bare metal (single-user decode, same GPUs).
 
-**Flash-Next (experimental preview)** has its own image, `ghcr.io/bpx03/qengine:flash-preview` (also tagged `1.3-preview.1` and
-`sha-<commit>-flash-preview`; text only, built from the
-`flash-next-preview` branch with `--build-arg VISION=0`; it contains both engine libraries). Point `QE_MODEL` at the converted directory and pass
-the `FLASH_*` variables with `-e`:
+**Flash-Next** runs in the same image (`latest` or `1.3.3.1`; image input with `--vision 1` needs the `vision` or
+`1.3.3.1-vision` image).
+Point `QE_MODEL` at the
+Flash-Next model directory and pass the `FLASH_*` variables with `-e`:
 
 ```bash
 docker run -d --name qengine-flash --gpus all --ipc=host --ulimit memlock=-1 \
   -p 8080:8080 -p 127.0.0.1:9393:9393 \
   -v /path/to/models:/app/models:ro -v qengine-cache:/root/.cache/qengine \
-  -e QE_MODEL=/app/models/Qwen3.8-Flash-Next-QE-INT4 -e FLASH_MAX_SEQS=16 \
-  ghcr.io/bpx03/qengine:flash-preview
+  -e QE_MODEL=/app/models/Qwen3.8-Flash-Next-QE-INT4 \
+  ghcr.io/bpx03/qengine:latest
 ```
 
-Add `-e FLASH_NGRAM_PIN=0` for disk mode on a low-RAM host (see [Hardware and host memory](#hardware-and-host-memory)).
+If one of the cards also drives a desktop, add `-e FLASH_EC_MARGIN_MB=256,2048,256` (that card's position in
+`QE_GPUS`; 27B: `-e QE_RESERVE_GB=1.5,3,1.5`). Add `-e FLASH_NGRAM_PIN=0` for disk mode on a low-RAM host (see [Hardware and host memory](#hardware-and-host-memory)).
 
 If you built the model yourself and kept the BF16 n-gram table (skipped step 5), `model-00016-of-00017.safetensors`
 in the converted directory is a link into the original download. Mount that download at the same absolute path
@@ -487,13 +928,15 @@ https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered in `be
 ```
 src/              engine: slots, prompt cache, MTP, scheduling (engine.*), per-GPU worker (model.*), C API (capi.cpp)
 src/kernels/      GEMV / GEMM (INT4, INT8), attention (prefill + FP8 decode), DeltaNet, all-reduce, sampling, MTP
-src/flash/        Qwen3.8-Flash-Next engine (preview): libqflash.so (C API, slots, archive), flash_run, kernels
+src/flash/        Qwen3.8-Flash-Next engine: libqflash.so (C API, slots, archive), flash_run, kernels
 server/           app.py (OpenAI + Anthropic API, tool calls, grammars), engine.py (ctypes), model_profile.py
-                  (per-model defaults), qe_capi.h (C API contract), vision.py,
+                  (per-model defaults), qe_capi.h (C API contract), vision.py, steering.py (activation steering),
+                  engine_stats.py (per-request stats lines),
                   metrics.py + dashboard.html + qetop.py (monitoring), templates/ (chat template), run.sh
 tests/            regression tests: caches, slots, pool, batching, MTP, sampling, grammars, kernels
 tools/            reference.py / reference_vision.py (HF golden dumps), draft_vocab.py (MTP draft vocabulary),
                   convert_flash_next.py / convert_ngram_int8.py / flash_expert_prior.py / flash_cold_experts.py (Flash-Next)
+                  quant_int8.py (experimental QFN INT8 conversion; current runtime cannot load it)
 bench/            serving_suite.py (vllm bench serve suite), vllm_cfg_best.sh, compare/ (harness)
 ```
 
@@ -508,6 +951,8 @@ counts. Tests that compare against Hugging Face golden dumps (`refs/`) are not i
 ```bash
 python3 -m pip install -r requirements-dev.txt
 python3 tests/test_grammar.py && python3 tests/test_toolcall_parse.py   # CPU only
+python3 tests/test_env.py && python3 tests/test_tool_order.py           # CPU only: env switches, FLASH_COMM rule, tool order
+python3 tests/test_reasoning_effort.py                                  # CPU only: --reasoning-effort default and per-request override
 python3 tests/test_gemv.py && python3 tests/test_gemm.py                # kernels vs torch (one GPU)
 python3 tests/test_cache.py && python3 tests/test_slots.py              # prompt cache, slots
 python3 tests/test_batch.py 300 3 && python3 tests/test_pool.py         # batching, KV pool under pressure

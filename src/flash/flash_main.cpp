@@ -1,8 +1,9 @@
+#include "../env.h"
 #include <sys/mman.h>
 #include <cuda_profiler_api.h>
-// flash_run: load Qwen3.8-Flash-Next (qengine INT4 checkpoint) on 3 GPUs, run a prompt and greedy decode.
+// flash_run: load native Flash-Next INT4 or manifest-selected INT8 on 2 or 3 GPUs.
 //   flash_run [--model DIR] [--dev 0,1,2] [--ctx 262144] [--w 176,160,176] --ids 1,2,3 [--gen 16] [--logits out.bin]
-#include <dirent.h>
+//   (--w: expert-group weights per GPU, default 176,160,176 on 3 GPUs, equal on 2)
 #include <cstdint>
 
 #include <algorithm>
@@ -17,7 +18,9 @@
 #include <functional>
 #include <vector>
 
+#include "../gpu_guard.h"
 #include "flash.h"
+#include "flash_steer.h"
 #include "../json.h"
 
 using namespace flash;
@@ -36,11 +39,13 @@ static std::vector<std::string> split(const std::string& s, char c) {
 // 16 n-gram embedding rows (bigram heads 0..7, trigram heads 8..15) of token t of the history h -> out[2560]
 static void ngram_row(const HostTables& ht, const std::vector<int>& h, int t, bf16* out) {
     // shifted tokens within the EOS-delimited segment (previous EOS excluded from the current position)
-    int seg = 0;
-    for (int i = t - 1; i >= 0; i--)
-        if (h[i] == EOS) { seg = i + 1; break; }
+    // shifted token s is used iff no EOS sits in [t - s, t - 1] (the previous EOS ends the segment): only the two
+    // previous positions decide (prefill-r4: the scan back to the last EOS was O(t) per token, O(n^2) per prompt:
+    // 100K prompt 14 -> 60 ms of host time per 4K batch, serial with the GPU)
     long long sh[3];
-    for (int s = 0; s < 3; s++) sh[s] = (t - s >= seg && t - s >= 0) ? h[t - s] : EOS;
+    sh[0] = h[t];
+    sh[1] = (t >= 1 && h[t - 1] != EOS) ? h[t - 1] : EOS;
+    sh[2] = (t >= 2 && h[t - 1] != EOS && h[t - 2] != EOS) ? h[t - 2] : EOS;
     auto mul = [](long long a, long long b) { return (long long)((unsigned long long)a * (unsigned long long)b); };
     long long big = mul(sh[0], ht.mult[0]) ^ mul(sh[1], ht.mult[1]);
     long long tri = big ^ mul(sh[2], ht.mult[2]);
@@ -53,9 +58,23 @@ static void ngram_row(const HostTables& ht, const std::vector<int>& h, int t, bf
     }
 }
 
-int main(int argc, char** argv) {
+// rows t0 .. t0 + m - 1 of the n-gram embedding (PLE input) in parallel: host reads of the n-gram table, serial with
+// the GPU between prefill batches (prefill-r4)
+static void ngram_rows(const HostTables& ht, const std::vector<int>& h, int t0, int m, bf16* out) {
+    const int nt = m >= 256 ? 8 : 1;
+    auto part = [&](int k) {
+        for (int j = (int)((long)m * k / nt); j < (int)((long)m * (k + 1) / nt); j++) ngram_row(ht, h, t0 + j, out + (size_t)j * H);
+    };
+    if (nt == 1) { part(0); return; }
+    std::vector<std::thread> th;
+    for (int k = 1; k < nt; k++) th.emplace_back(part, k);
+    part(0);
+    for (auto& x : th) x.join();
+}
+
+int main(int argc, char** argv) try {
     std::string ids_file, cold_file = "default";
-    std::string model = "models/Qwen3.8-Flash-Next-QE-INT4", ids_s, logits_path, devs_s = "0,1,2", w_s = "176,160,176";
+    std::string model = "models/Qwen3.8-Flash-Next-QE-INT4", ids_s, logits_path, devs_s, w_s;
     int gen = 16, ctx = 262144, kdraft = 0;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -84,11 +103,27 @@ int main(int argc, char** argv) {
         else if (a == "--ids-file") ids_file = nxt();
         else if (a == "--cold") cold_file = nxt();
     }
+    const bool use_mtp = kdraft > 0;
+    Checkpoint checkpoint;
+    checkpoint.open(model,use_mtp,env_str("QE_MTP_FILE") ? env_str("QE_MTP_FILE") : "");
+    const SafeTensors& st=checkpoint.body;
+    const SafeTensors& mst=checkpoint.mtp;
+    const SafeTensors& ngram_tensors=checkpoint.ngram_tensors();
     std::vector<int> devs, prompt;
+    if (devs_s.empty()) {  // default: every visible GPU (CUDA_VISIBLE_DEVICES), at most 3
+        int n = 0;
+        CUDA_CHECK(cudaGetDeviceCount(&n));
+        for (int i = 0; i < std::min(n, 3); i++) devs_s += (i ? "," : "") + std::to_string(i);
+    }
     for (auto& x : split(devs_s, ',')) devs.push_back(std::stoi(x));
+    {  // one QEngine process per GPU (gpu_guard.h)
+        const std::string busy = qe_gpu_guard::acquire(devs);
+        if (!busy.empty()) { fprintf(stderr, "flash_run: %s\n", busy.c_str()); return 3; }
+    }
     for (auto& x : split(ids_s, ',')) prompt.push_back(std::stoi(x));
     std::vector<double> wts;
     for (auto& x : split(w_s, ',')) wts.push_back(std::stod(x));
+    if (wts.empty()) wts = default_group_weights((int)devs.size());
     std::vector<std::vector<int>> prompts_all;  // --ids-file: one prompt per line (plain greedy, for statistics)
     if (!ids_file.empty()) {
         FILE* f = fopen(ids_file.c_str(), "r");
@@ -107,32 +142,21 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     auto secs = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
 
-    SafeTensors st;
-    {
-        DIR* d = opendir(model.c_str());
-        for (dirent* e; (e = readdir(d));) {
-            std::string n = e->d_name;
-            if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0) st.open(model + "/" + n);
-        }
-        closedir(d);
-    }
-    SafeTensors mst;  // MTP: BF16 dense parts + the INT4 experts
-    bool use_mtp = kdraft > 0;
-    if (use_mtp) {
-        mst.open(model + "/mtp.safetensors");
-        mst.open(model + "/mtp-int4.safetensors");
-    }
+    // Checkpoint owns every mapping until all workers and startup threads finish.
     HostTables ht;
     // INT8 n-gram table when the model directory has it (FLASH_NGRAM=bf16 / int8 forces one)
-    const char* ngv = getenv("FLASH_NGRAM");
-    const bool ng8 = ngv ? !strcmp(ngv, "int8") : st.has("model.language_model.layers.1.ple.ple_embedding.ngram_q8.shard_0");
+    const char* ngv = env_str("FLASH_NGRAM");
+    const bool ng8 = checkpoint.format==WeightFormat::Int8 || (ngv ? !strcmp(ngv, "int8") : ngram_tensors.has("model.language_model.layers.1.ple.ple_embedding.ngram_q8.shard_0"));
+    const auto ngram_span=checkpoint_detail::ngram_span(ngram_tensors,ng8);
     {
         const TensorInfo& emb = st.get("model.language_model.embed_tokens.weight");
+        if(emb.dtype!="BF16" || emb.shape!=std::vector<long long>{VOCAB,H} || emb.nbytes!=(size_t)VOCAB*H*2)
+            throw std::runtime_error("model.language_model.embed_tokens.weight: expected BF16 [248320,2560]");
         ht.embed = (const bf16*)pin_host(emb.data, emb.nbytes);
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++) {
-            if (ng8) ht.ngram8.push_back((const uint8_t*)st.get(pe + "ngram_q8.shard_" + std::to_string(i)).data);
-            else ht.ngram.push_back((const bf16*)st.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight").data);
+            if (ng8) ht.ngram8.push_back((const uint8_t*)ngram_tensors.get(pe + "ngram_q8.shard_" + std::to_string(i)).data);
+            else ht.ngram.push_back((const bf16*)ngram_tensors.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight").data);
         }
         memcpy(ht.mult, st.get(pe + "layer_multipliers").data, 24);
         memcpy(ht.vsz, st.get(pe + "ngram_heads_vocab_sizes").data, 8 * PLE_HEADS);
@@ -144,7 +168,7 @@ int main(int argc, char** argv) {
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
         auto tens = [&](int i) -> const TensorInfo& {
             const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
-            return ng8 ? st.get(pe + "ngram_q8.shard_" + std::to_string(i)) : st.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight");
+            return ng8 ? ngram_tensors.get(pe + "ngram_q8.shard_" + std::to_string(i)) : ngram_tensors.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight");
         };
         for (int i = 0; i < 128; i++) {
             const TensorInfo& t = tens(i);
@@ -153,10 +177,15 @@ int main(int argc, char** argv) {
         }
         // file-backed mappings cannot be registered: copied into page-locked THP memory (pin_host)
         const size_t b = lo, e = hi;
-        size_t foff = 0;
-        const std::string fpath = st.file_of((const void*)b, &foff);
-        const bool pinned = !getenv("FLASH_NGRAM_PIN") || atoi(getenv("FLASH_NGRAM_PIN"));  // 0: file mapping (HMM)
-        if (!pinned && (!getenv("FLASH_NGRAM_RANDOM") || atoi(getenv("FLASH_NGRAM_RANDOM"))))  // random rows: no read-around
+        const size_t foff=ngram_span.offset;
+        const std::string& fpath=ngram_span.file;
+        const bool pinned = env_int("FLASH_NGRAM_PIN", 1);  // 0: file mapping (HMM)
+        if(!pinned) for(int device:devs) {
+            int pageable=0;
+            CUDA_CHECK(cudaDeviceGetAttribute(&pageable,cudaDevAttrPageableMemoryAccess,device));
+            CHECK(pageable,"FLASH_NGRAM_PIN=0 needs GPU access to pageable host memory (HMM, NVIDIA open kernel modules)");
+        }
+        if (!pinned && (env_int("FLASH_NGRAM_RANDOM", 1)))  // random rows: no read-around
             madvise((void*)(b & ~(uintptr_t)4095), e - (b & ~(uintptr_t)4095), MADV_RANDOM);
         char* pin = !pinned ? (char*)b
                   : fpath.empty() ? pin_host((const void*)b, e - b, 32, true) : pin_host_file(fpath, foff, e - b, (const void*)b);
@@ -173,13 +202,14 @@ int main(int argc, char** argv) {
         memcpy(ngd.voff, ht.voff, sizeof(ngd.voff));
         printf("[%.1fs] n-gram table pinned (%.1f GB)\n", secs(), (e - b) / 1e9);
     }
-    Comm comm = comm_create(ng, PFM * H, H);
+    Comm comm = comm_create(ng, ARU_MAX * H, H);
     const bool p2p = comm_enable_p2p(comm, devs.data());
     printf("all-reduce: %s\n", p2p ? "P2P" : "host memory");
+    comm_select_path(comm, devs.data(), "FLASH_COMM", true);
     auto plans = make_plan(ng, wts);
     std::vector<int> draft_ids;  // MTP draft vocabulary: the most frequent tokens (token_rank.bin)
     {
-        const int nd = getenv("FLASH_DRAFT_V") ? atoi(getenv("FLASH_DRAFT_V")) : 65536;
+        const int nd = env_int("FLASH_DRAFT_V", 65536);
         FILE* f = fopen((model + "/token_rank.bin").c_str(), "rb");
         if (f && nd > 0) {
             draft_ids.resize(nd);
@@ -208,28 +238,38 @@ int main(int argc, char** argv) {
     }
     std::vector<float> prior;  // expert-cache seed: per-token routing probabilities [48][512] (tools/flash_expert_prior.py)
     {
-        const std::string pf = getenv("FLASH_EC_PRIOR") ? getenv("FLASH_EC_PRIOR") : model + "/expert_prior.bin";
+        const std::string pf = env_str("FLASH_EC_PRIOR") ? env_str("FLASH_EC_PRIOR") : model + "/expert_prior.bin";
         if (FILE* f = fopen(pf.c_str(), "rb")) {
             prior.resize((size_t)LAYERS * NE);
             if (fread(prior.data(), 4, prior.size(), f) != prior.size()) prior.clear();
             fclose(f);
         }
     }
+    // a context above the native 262,144: YaRN with factor context / 262,144 (FLASH_YARN overrides)
+    if (ctx > NATIVE_CTX) set_yarn_factor((double)ctx / NATIVE_CTX);
     std::vector<Worker*> W(ng);
+    struct WorkerLifetime {
+        const std::vector<Worker*>& workers;
+        ~WorkerLifetime() { for(auto* worker:workers) if(worker) worker->stop_ngram_stage(); }
+    } worker_lifetime{W};
     std::vector<int> nw(ng);
     {
         std::vector<std::thread> th;
+        std::vector<std::exception_ptr> errors(ng);
         for (int r = 0; r < ng; r++)
             th.emplace_back([&, r] {
-                W[r] = new Worker(plans[r], devs[r], comm, ctx);
+                try {
+                W[r] = new Worker(plans[r], devs[r], comm, ctx, checkpoint.format);
                 W[r]->set_cold(cold);
                 W[r]->set_expert_prior(prior);
                 W[r]->set_draft_vocab(draft_ids);
                 W[r]->load(st, ht, use_mtp ? &mst : nullptr);
                 nw[r] = W[r]->nallocs();
                 W[r]->alloc_state();
+                } catch(...) { errors[r]=std::current_exception(); }
             });
         for (auto& t : th) t.join();
+        for(const auto& error:errors) if(error) std::rethrow_exception(error);
     }
     for (int r = 0; r < ng; r++) {
         for (int g = 0; g < ng; g++) {
@@ -239,8 +279,65 @@ int main(int argc, char** argv) {
             W[r]->set_agpeer(g, W[g]);
         }
         W[r]->set_ngram(ngd);
-        if (kdraft > 0 && getenv("FLASH_NGRAM_PIN") && !atoi(getenv("FLASH_NGRAM_PIN")) && !(getenv("FLASH_NGRAM_HMM") && atoi(getenv("FLASH_NGRAM_HMM"))))
+        if (kdraft > 0 && !env_int("FLASH_NGRAM_PIN", 1) && !(env_int("FLASH_NGRAM_HMM", 0)))
             W[r]->start_ngram_stage(&ht);
+    }
+    if ((env_str("QE_STEER") && *env_str("QE_STEER")) || (env_str("QE_STEER_DIR") && *env_str("QE_STEER_DIR"))) {  // flash_steer.h
+        std::vector<SteerSpec> sv;
+        int def = -1;
+        try {
+            sv = steer_load_env(H, LAYERS, model, &def);
+        } catch (std::exception& ex) {
+            fprintf(stderr, "flash_run: %s\n", ex.what());
+            return 1;
+        }
+        const int nv = sv.size();
+        std::vector<int> lo(nv), hi(nv);
+        std::vector<float> w;
+        for (int v = 0; v < nv; v++) {
+            lo[v] = sv[v].flo; hi[v] = sv[v].fhi;
+            w.insert(w.end(), sv[v].w.begin(), sv[v].w.end());
+            printf("%s\n", sv[v].log_line().c_str());
+        }
+        for (int r = 0; r < ng; r++) W[r]->set_steer(nv, lo.data(), hi.data(), w.data());
+        int vec = def;  // QE_STEER_VEC=<name> picks another one, QE_STEER_OFF=1: none
+        if (const char* n = env_str("QE_STEER_VEC"))
+            for (int v = 0; v < nv; v++) if (sv[v].name == n) vec = v;
+        if (vec < 0 && nv == 1) vec = 0;
+        if (env_int("QE_STEER_OFF", 0)) vec = -1;
+        const float sc = env_double("QE_STEER_SCALE", 1.f);
+        // QE_STEER_MODE=add|project, QE_STEER_LAYERS=lo:hi override the vector's defaults (as a request would)
+        int smd = -1, slo = -1, shi = -1;
+        if (const char* m = env_str("QE_STEER_MODE"); m && *m) smd = !strcmp(m, "project") ? 1 : !strcmp(m, "add") ? 0 : -9;
+        if (const char* l = env_str("QE_STEER_LAYERS"); l && *l && sscanf(l, "%d:%d", &slo, &shi) != 2) slo = shi = -9;
+        if (vec >= 0) {
+            const std::string err = steer_resolve(sv[vec], smd, slo, shi);
+            if (!err.empty()) { fprintf(stderr, "flash_run: %s\n", err.c_str()); return 1; }
+        }
+        for (int r = 0; r < ng; r++) W[r]->set_steer_slot(0, vec, smd, slo, shi, sc);
+        printf("steering: run with %s, mode %s, layers %d..%d, scale %g\n", vec >= 0 ? sv[vec].name.c_str() : "off",
+               smd == 1 ? "project" : "add", slo, shi, sc);
+    } else if (const char* sy = env_str("FLASH_STEER_SYNTH")) {  // gate / debug: random unit directions, mode:lo:hi:alpha:seed
+        auto f = split(sy, ':');
+        const int mode = f.at(0) == "project" ? 1 : 0, lo = std::stoi(f.at(1)), hi = std::stoi(f.at(2));
+        const float al = f.size() > 3 ? std::stof(f[3]) : 1.f;
+        unsigned long long x = f.size() > 4 ? std::stoull(f[4]) : 1;
+        std::vector<float> w((size_t)2 * LAYERS * H, 0.f);  // [2 modes][LAYERS][H]: the synthetic one in its mode
+        for (int l = lo; l <= hi; l++) {
+            double n2 = 0;
+            for (int d = 0; d < H; d++) {
+                x = x * 6364136223846793005ull + 1442695040888963407ull;
+                const float u = ((x >> 40) & 0xffffff) / 16777216.f - 0.5f;
+                w[((size_t)mode * LAYERS + l) * H + d] = u;
+                n2 += (double)u * u;
+            }
+            const float sc = (mode ? sqrtf(al) : al) / (float)sqrt(n2);
+            for (int d = 0; d < H; d++) w[((size_t)mode * LAYERS + l) * H + d] *= sc;
+        }
+        for (int r = 0; r < ng; r++) W[r]->set_steer(1, &lo, &hi, w.data());
+        const bool off = env_int("QE_STEER_OFF", 0);
+        for (int r = 0; r < ng; r++) W[r]->set_steer_slot(0, off ? -1 : 0, mode, lo, hi, 1.f);
+        printf("steering (synthetic): mode=%s, layers %d..%d, alpha %g%s\n", mode ? "project" : "add", lo, hi, al, off ? ", off" : "");
     }
     printf("[%.1fs] loaded; context capacity %d tokens (QSA KV split by position)\n", secs(), ctx);
     for (int r = 0; r < ng; r++)
@@ -249,10 +346,16 @@ int main(int argc, char** argv) {
 
     {
         const Worker::EcStats& es = W[0]->ec_stats();
-        printf("expert cache: GPU0 %d cold groups, %d slots in the KV pool tail (%d live, %d resident), seed H2D %.1f GB/s\n",
-               es.ncold, es.slots, es.live_slots, es.resident, es.seed_gbs);
+        printf("expert cache: GPU0 %d cold groups, %d slots in the KV pool tail + big-batch buffers (%d of them borrowed tails; %d live, %d resident), seed H2D %.1f GB/s\n",
+               es.ncold, es.slots, es.bt_slots, es.live_slots, es.resident, es.seed_gbs);
     }
-    if (getenv("FLASH_CSUM"))
+    if (env_int("FLASH_GSUM", 0))
+        for (int r = 0; r < ng; r++) {
+            unsigned long long e = 0, o = 0;
+            W[r]->gsum(nw[r], &e, &o);
+            printf("GSUM rank %d experts %016llx other %016llx\n", r, e, o);
+        }
+    if (env_str("FLASH_CSUM"))
         for (int r = 0; r < ng; r++) printf("  GPU%d weights checksum %llx (%d allocations)\n", devs[r], W[r]->checksum(0, nw[r]), nw[r]);
     // persistent worker threads (spin on a step counter: no thread start per step)
     std::function<void(int)> job;
@@ -324,15 +427,15 @@ int main(int argc, char** argv) {
         pool_run();
         return out[m - 1];
     };
-    if (getenv("FLASH_TF")) {
+    if (env_str("FLASH_TF")) {
         // teacher-forced next-token log-probabilities: FLASH_TF = file with one sequence per line (comma-separated ids,
         // optionally "N:" in front = rows to evaluate, default FLASH_TF_N or 64): the first n - N tokens are prefilled
         // (rows committed at once), the last N run as decode forwards of <= 16 rows (deferred commit) and every row's
         // full-vocabulary log-softmax (fp32, vocabulary order) goes to FLASH_TF_OUT, sequence after sequence
-        FILE* in = fopen(getenv("FLASH_TF"), "r");
-        FILE* fo = fopen(getenv("FLASH_TF_OUT"), "wb");
+        FILE* in = fopen(env_str("FLASH_TF"), "r");
+        FILE* fo = fopen(env_str("FLASH_TF_OUT"), "wb");
         CHECK(in && fo, "FLASH_TF / FLASH_TF_OUT");
-        const int defN = getenv("FLASH_TF_N") ? atoi(getenv("FLASH_TF_N")) : 64;
+        const int defN = env_int("FLASH_TF_N", 64);
         std::vector<std::vector<int>> maps(ng);
         std::vector<std::vector<float>> lg(ng);
         for (int r = 0; r < ng; r++) {
@@ -359,7 +462,7 @@ int main(int argc, char** argv) {
             for (int r = 0; r < ng; r++) W[r]->reset();
             hist.clear();
             const int np0 = n - N;
-            static const int tfb = getenv("FLASH_TF_BATCH") ? atoi(getenv("FLASH_TF_BATCH")) : 0;  // prefill_batch of up to tfb rows
+            static const int tfb = env_int("FLASH_TF_BATCH", 0);  // prefill_batch of up to tfb rows
             for (int i = 0; tfb > 0 && i < np0; i += tfb) {
                 const int m = std::min(tfb, np0 - i);
                 std::vector<int> ch(ids.begin() + i, ids.begin() + i + m);
@@ -409,7 +512,7 @@ int main(int argc, char** argv) {
         fflush(stdout);
         _exit(0);  // the worker pool threads are not joined
     }
-    if (getenv("FLASH_DET")) {  // determinism: the prompt twice, residuals of every layer compared (rank 0)
+    if (env_str("FLASH_DET")) {  // determinism: the prompt twice, residuals of every layer compared (rank 0)
         const int m0 = std::min((int)prompt.size(), MAXP);
         std::vector<float> d1((size_t)LAYERS * m0 * RW), d2(d1.size());
         std::vector<int> ch(prompt.begin(), prompt.begin() + m0);
@@ -451,10 +554,10 @@ int main(int argc, char** argv) {
             printf("prompt %zu/%zu: %zu tokens\n", pi + 1, prompts_all.size(), pr.size());
         }
         printf("multi-prompt: %ld decode tokens, %.1f tok/s\n", ntok, ntok / tt);
-        if (getenv("FLASH_STATS")) {
+        if (env_str("FLASH_STATS")) {
             std::vector<int> stv;
             W[0]->get_stats(stv);
-            FILE* f = fopen(getenv("FLASH_STATS"), "wb");
+            FILE* f = fopen(env_str("FLASH_STATS"), "wb");
             fwrite(stv.data(), 4, stv.size(), f);
             fclose(f);
         }
@@ -462,7 +565,7 @@ int main(int argc, char** argv) {
         for (auto& t : pool) t.join();
         return 0;
     }
-    const int nrep = getenv("FLASH_PFREP") ? std::max(1, atoi(getenv("FLASH_PFREP"))) : 1;  // timing: run the prompt N times
+    const int nrep = env_set("FLASH_PFREP") ? std::max(1, env_int("FLASH_PFREP", 1)) : 1;  // timing: run the prompt N times
     const size_t hist0 = hist.size();
     double tp = 0;
     int nxt = 0;
@@ -474,24 +577,28 @@ int main(int argc, char** argv) {
     hist.resize(hist0);
     drafts.clear();
     for (int r = 0; r < ng; r++) W[r]->reset();
-    if (getenv("FLASH_DUMP")) {  // residual after every layer of the first prompt chunk (rank 0)
+    if (env_str("FLASH_DUMP")) {  // residual after every layer of the first prompt chunk (rank 0)
         dumpbuf.resize((size_t)LAYERS * MAXM * RW);
         W[0]->dump_ = dumpbuf.data();
     }
-    if (getenv("FLASH_RDUMP")) W[0]->rdump_.assign((size_t)LAYERS * np * TOPK, -1);  // debug: prefill routing (FLASH_GRAPH=0)
+    if (env_str("FLASH_RDUMP")) W[0]->rdump_.assign((size_t)LAYERS * np * TOPK, -1);  // debug: prefill routing (FLASH_GRAPH=0)
     tp = secs();
-    const bool pfp = !getenv("FLASH_PF") || atoi(getenv("FLASH_PF"));
-    const bool pfb = pfp && !(getenv("FLASH_PFB") && atoi(getenv("FLASH_PFB")) == 0);
+    const bool pfp = env_int("FLASH_PF", 1);
+    const bool pfb = pfp && !(env_int("FLASH_PFB", 1) == 0);
     if (pfb) {  // batched prefill: n <= pf_batch() rows per call (MoE half over the whole batch), then the MTP fill
-        const int B = W[0]->pf_batch();
+        const int B = W[0]->pf_batch((long long)np + gen + 8);  // (rows past pfbn_mid_ only while the KV stays below the alias)
+        std::vector<int> cuts;  // FLASH_RUN_CUTS=p,q,...: a batch also ends at these positions (the server's checkpoints)
+        if (const char* c = env_str("FLASH_RUN_CUTS")) for (auto& x : split(c, ',')) if (!x.empty()) cuts.push_back(std::stoi(x));
         for (int i = 0, m = 0; i < np; i += m) {
-            m = np - i <= B ? np - i : B - PFM;  // nominal batch B - PFM; a tail of <= PFM rows joins the last one
+            m = W[0]->pf_batch_rows(np - i, B);  // nominal batch B - PFM; a tail of <= PFM rows joins the last one
+            for (int c : cuts) if (c > i && c < i + m) { m = c - i; break; }
+            if (env_str("FLASH_RUN_CUTS") && env_str("FLASH_PFT")) printf("  batch [%d, %d)\n", i, i + m);
             std::vector<int> ch(prompt.begin() + i, prompt.begin() + i + m);
             std::vector<bf16> rows((size_t)m * H);
-            for (int j = 0; j < m; j++) {
-                hist.push_back(ch[j]);
-                ngram_row(ht, hist, (int)hist.size() - 1, rows.data() + (size_t)j * H);
-            }
+            const double tg0 = secs();
+            for (int j = 0; j < m; j++) hist.push_back(ch[j]);
+            ngram_rows(ht, hist, (int)hist.size() - m, m, rows.data());
+            if (env_str("FLASH_PFT_HOST")) fprintf(stderr, "[pft] batch at %d: n-gram rows %.2f ms\n", i, (secs() - tg0) * 1e3);
             int o = 0, d = 0;
             const bool last = i + m >= np;
             std::vector<int> mt;
@@ -512,11 +619,11 @@ int main(int argc, char** argv) {
                 if (last) drafts = {d};
             }
             nxt = o;
-            if (getenv("FLASH_PFT")) printf("  batch at %d (%d rows): %.1f ms\n", i, m, (secs() - tp) * 1e3), tp = secs();
+            if (env_str("FLASH_PFT")) printf("  batch at %d (%d rows): %.1f ms\n", i, m, (secs() - tp) * 1e3), tp = secs();
             {  // FLASH_PROF_BATCHES=a,b,c,...: cudaProfilerStart before / Stop after each listed batch (nsys capture range)
                 static std::vector<int> pb;
                 static bool init = false;
-                if (!init) { init = true; if (const char* e = getenv("FLASH_PROF_BATCHES")) for (auto& x : split(e, ',')) pb.push_back(std::stoi(x)); }
+                if (!init) { init = true; if (const char* e = env_str("FLASH_PROF_BATCHES")) for (auto& x : split(e, ',')) pb.push_back(std::stoi(x)); }
                 static int bcount = 0;
                 const int bi = bcount++;
                 if (std::find(pb.begin(), pb.end(), bi) != pb.end()) { for (int r = 0; r < ng; r++) { cudaSetDevice(devs[r]); cudaDeviceSynchronize(); } cudaProfilerStop(); }
@@ -551,7 +658,7 @@ int main(int argc, char** argv) {
             }
             nxt = o;
             if (last && use_mtp) drafts = {d};
-            if (getenv("FLASH_PFT")) printf("  chunk %d (%d rows): %.1f ms\n", i / PFM, m, (secs() - tp) * 1e3), tp = secs();
+            if (env_str("FLASH_PFT")) printf("  chunk %d (%d rows): %.1f ms\n", i / PFM, m, (secs() - tp) * 1e3), tp = secs();
         }
         last_commit = 0;
     }
@@ -568,13 +675,13 @@ int main(int argc, char** argv) {
     if (use_mtp)
         for (int j = 1; j < kdraft; j++) drafts.push_back(mtp({drafts.back()}, np + j - 1, true));
     if (!W[0]->rdump_.empty()) {  // [48][np][10] int32
-        FILE* f = fopen(getenv("FLASH_RDUMP"), "wb");
+        FILE* f = fopen(env_str("FLASH_RDUMP"), "wb");
         fwrite(W[0]->rdump_.data(), 4, W[0]->rdump_.size(), f);
         fclose(f);
         W[0]->rdump_.clear();
     }
     tp = secs() - tp;
-    if (nrep > 1) printf("prefill run %d: %d tokens in %.1f ms\n", rep, np, tp * 1e3);
+    if (nrep > 1) printf("prefill run %d: %d tokens in %.1f ms; next %d\n", rep, np, tp * 1e3, nxt);
     if (W[0]->dbgh_) {  // determinism check: per layer hashes of this repetition vs the first one (every card)
         static std::vector<std::vector<unsigned long long>> h0(ng);
         static const char* kind[12] = {"R after mixer", "routing", "MoE partial", "x (MoE input)", "x (QSA input)", "qkv proj",
@@ -584,7 +691,7 @@ int main(int argc, char** argv) {
             W[r]->dbg_hashes(h);
             if (rep == 0) {
                 h0[r] = h;
-                if (const char* o = getenv("FLASH_DBGHASH_OUT")) {  // cross-process comparison
+                if (const char* o = env_str("FLASH_DBGHASH_OUT")) {  // cross-process comparison
                     FILE* f = fopen((std::string(o) + "." + std::to_string(r)).c_str(), "wb");
                     fwrite(h.data(), 8, h.size(), f);
                     fclose(f);
@@ -600,24 +707,63 @@ int main(int argc, char** argv) {
                    fl < 0 ? "IDENTICAL" : "differs", fl, fk >= 0 ? kind[fk] : "-", nd, (LAYERS + 1) * Worker::DBGK, nxt);
         }
     }
-    if (nrep > 1 && getenv("FLASH_LOGITS_NEXT")) {  // check every repetition (graph replays)
-        step2({nxt}, np, true, false, 0);
-        FILE* f = fopen((std::string(getenv("FLASH_LOGITS_NEXT")) + "." + std::to_string(rep)).c_str(), "wb");
-        fwrite(logits.data(), 4, nv0, f);
-        fclose(f);
+    for (int r = 0; r < ng; r++) W[r]->dbg_xqrep(rep);
+    if (W[0]->rowh_) {  // FLASH_DBGHASH=2: per (layer, row) hashes vs the first repetition: first differing per kind
+        static std::vector<std::vector<unsigned long long>> r0(ng);
+        static std::vector<std::vector<double>> l0(ng);
+        static const char* kn[4] = {"xh before MoE", "xq after MoE (in place)", "MoE partial", "routing"};
+        for (int r = 0; r < ng; r++) {
+            std::vector<unsigned long long> h;
+            W[r]->dbg_rowh(h);
+            std::vector<double> l1;
+            W[r]->dbg_rowl1(l1);
+            if (rep == 0) { r0[r] = h; l0[r] = l1; continue; }
+            const int RN = W[r]->rowh_n_;
+            for (int l = 0, done = 0; l < LAYERS && !done; l++)  // MoE partial L1 of the first differing rows
+                for (int row = 0; row < RN; row++)
+                    if (h[((size_t)l * RN + row) * 4 + 2] != r0[r][((size_t)l * RN + row) * 4 + 2]) {
+                        for (int q = std::max(0, row - 2); q < std::min(RN, row + 10); q++)
+                            printf("rowl1 rep %d rank %d layer %d row %d: %.6f vs %.6f (rel %.2e)%s\n", rep, r, l, q, l1[(size_t)l * RN + q],
+                                   l0[r][(size_t)l * RN + q], fabs(l1[(size_t)l * RN + q] - l0[r][(size_t)l * RN + q]) / (l0[r][(size_t)l * RN + q] + 1e-30),
+                                   h[((size_t)l * RN + q) * 4 + 2] != r0[r][((size_t)l * RN + q) * 4 + 2] ? " *" : "");
+                        done = 1;
+                        break;
+                    }
+            for (int k = 0; k < 4; k++) {
+                int fl = -1, fr = -1, nd = 0, nl = 0, lastl = -1;
+                for (int l = 0; l < LAYERS; l++)
+                    for (int row = 0; row < RN; row++)
+                        if (h[((size_t)l * RN + row) * 4 + k] != r0[r][((size_t)l * RN + row) * 4 + k]) {
+                            if (fl < 0) { fl = l; fr = row; }
+                            if (l == fl) { nd++; if (lastl < 0) lastl = row; nl = row; }
+                        }
+                if (fl >= 0) printf("rowh rep %d rank %d %s: first layer %d, rows %d..%d (%d rows differ there)\n", rep, r, kn[k], fl, fr, nl, nd);
+            }
+        }
+    }
+    if (nrep > 1 && env_str("FLASH_LOGITS_NEXT")) {  // check every repetition (graph replays)
+        // FLASH_LOGITS_NEXT_K=k: the same forward k times after this prefill (decode determinism on a fixed state)
+        const int kn = env_set("FLASH_LOGITS_NEXT_K") ? std::max(1, env_int("FLASH_LOGITS_NEXT_K", 1)) : 1;
+        for (int q = 0; q < kn; q++) {
+            step2({nxt}, np, true, false, 0);
+            FILE* f = fopen((std::string(env_str("FLASH_LOGITS_NEXT")) + "." + std::to_string(rep) + (kn > 1 ? "." + std::to_string(q) : "")).c_str(), "wb");
+            fwrite(logits.data(), 4, nv0, f);
+            fclose(f);
+        }
     }
     }
     if (W[0]->dump_) {
         W[0]->dump_ = nullptr;
         const int m0 = std::min((int)prompt.size(), MAXP);
-        FILE* f = fopen(getenv("FLASH_DUMP"), "wb");
+        FILE* f = fopen(env_str("FLASH_DUMP"), "wb");
         fwrite(dumpbuf.data(), 4, (size_t)LAYERS * m0 * RW, f);
         fclose(f);
     }
     printf("prompt %zu tokens in %.3f s; next %d\n", prompt.size(), tp, nxt);
-    if (getenv("FLASH_LOGITS_NEXT")) {  // check: logits (GPU0 vocab slice) of the forward of the first generated token
+    if (env_int("FLASH_XBYTES", 0)) for (int r = 0; r < ng; r++) W[r]->xb_report(prompt.size() * std::max(1, nrep));
+    if (env_str("FLASH_LOGITS_NEXT")) {  // check: logits (GPU0 vocab slice) of the forward of the first generated token
         step2({nxt}, np, true, true, 0);
-        FILE* f = fopen(getenv("FLASH_LOGITS_NEXT"), "wb");
+        FILE* f = fopen(env_str("FLASH_LOGITS_NEXT"), "wb");
         fwrite(logits.data(), 4, nv0, f);
         fclose(f);
         quit.store(true);
@@ -637,14 +783,18 @@ int main(int argc, char** argv) {
             fclose(f);
         }
     }
-    for (int r = 0; r < ng; r++) W[r]->nf_check("prefill", np);
+    for (int r = 0; r < ng; r++)
+        if (W[r]->nf_check("prefill", np)) {
+            fprintf(stderr, "[flash] FATAL: non-finite values in the prefill\n");
+            exit(1);
+        }
     printf("prefill %s\n", ec_summary(W).c_str());
     for (int r = 0; r < ng; r++) W[r]->ec_reset_stats();
     std::vector<int> gen_toks = {nxt};
     std::vector<double> dt;
-    if (getenv("FLASH_TEMP"))  // sampling (temperature, top-p 0.8, top-k 20 as the serving benchmark)
-        for (int r = 0; r < ng; r++) W[r]->set_sampling(atof(getenv("FLASH_TEMP")), 0.8f, 20, 0.f, 1234);
-    if (use_mtp && !getenv("FLASH_HOSTSPEC")) {  // device-side speculative steps (one graph per step)
+    if (env_set("FLASH_TEMP"))  // sampling (temperature, top-p 0.8, top-k 20 as the serving benchmark)
+        for (int r = 0; r < ng; r++) W[r]->set_sampling(env_double("FLASH_TEMP", 0.0), 0.8f, 20, 0.f, 1234);
+    if (use_mtp && !env_str("FLASH_HOSTSPEC")) {  // device-side speculative steps (one graph per step)
         const int last_chunk = np - (np - 1) / MAXP * MAXP;
         for (int r = 0; r < ng; r++)
             W[r]->spec_init(nxt, drafts.data(), kdraft, np, last_commit >= 0 ? last_commit : last_chunk, prompt[np - 1], np >= 2 ? prompt[np - 2] : EOS);
@@ -653,7 +803,7 @@ int main(int argc, char** argv) {
         if (W[0]->lookup_on()) {  // device lookup drafts: history = prompt + the pending token
             std::vector<int> h(prompt.begin(), prompt.begin() + np);
             h.push_back(nxt);
-            if (const char* cf = getenv("FLASH_CORPUS_FILE")) {  // lookup corpus: one answer (comma-separated ids) per line
+            if (const char* cf = env_str("FLASH_CORPUS_FILE")) {  // lookup corpus: one answer (comma-separated ids) per line
                 std::vector<std::vector<int>> ans;
                 if (FILE* f = fopen(cf, "r")) {
                     char* line = nullptr;
@@ -681,18 +831,35 @@ int main(int argc, char** argv) {
             const double a0 = secs();
             const bool lk = Lnext > 0;
             const int ks = lk ? Lnext : kdraft;  // after a lookup step the chain ran on the device when needed
+            static const bool xrank = env_int("FLASH_XRANK", 0);  // debug: per-rank emitted tokens
+            static const int ecv = env_int("FLASH_EC_VERIFY", 0);
+            std::vector<std::vector<int>> per(ng);
             job = [&](int r) {
                 std::vector<int> e(MAXM + 1);
                 const int n = W[r]->spec_step(ks, e.data(), lk);
-                if (r == 0) { em = e; em[MAXM] = n; }
+                e[MAXM] = n;
+                per[r].assign(e.begin(), e.begin() + n);
+                per[r].push_back(n);
+                if (ecv >= 2) { char w[40]; snprintf(w, sizeof(w), "after spec step %d", steps); W[r]->ec_verify(w); }
+                if (r == 0) em = e;
             };
             pool_run();
+            if (xrank)
+                for (int r = 1; r < ng; r++)
+                    if (per[r] != per[0]) {
+                        printf("XRANK MISMATCH at step %d: rank 0 emitted", steps);
+                        for (int t : per[0]) printf(" %d", t);
+                        printf(" | rank %d emitted", r);
+                        for (int t : per[r]) printf(" %d", t);
+                        printf("\n");
+                        fflush(stdout);
+                    }
             for (int i = 0; i < em[MAXM]; i++) gen_toks.push_back(em[i]);
             dt.push_back(secs() - a0);
             steps++;
             if (lk) { lk_steps++; lk_rows += ks; lk_tok += em[MAXM]; }
             prev_lk = lk;
-            static const bool lklog = getenv("FLASH_LK_LOG") && atoi(getenv("FLASH_LK_LOG"));
+            static const bool lklog = env_int("FLASH_LK_LOG", 0);
             if (lklog)  // per step: lookup?, rows - 1, emitted, GPU ms, then the next step's match length and drafts
                 printf("lkstep %d %d %d %.3f %d %d\n", (int)lk, ks, em[MAXM], W[0]->gpu_ms_.empty() ? 0.f : W[0]->gpu_ms_.back(),
                        W[0]->lookup_match(), W[0]->lookup_drafts());
@@ -763,8 +930,14 @@ int main(int argc, char** argv) {
                dt[dt.size() / 2] * 1e3, mean * 1e3, dt[dt.size() / 10] * 1e3, dt[dt.size() * 9 / 10] * 1e3, dt[0] * 1e3);
     }
     printf("decode %s\n", ec_summary(W).c_str());
-    if (getenv("FLASH_EC_STEPS")) {  // per decode step: misses (all cards) and host-timed step ms
-        FILE* f = fopen(getenv("FLASH_EC_STEPS"), "w");
+    for (auto* w : W) { w->selwin_report(); w->kvs_report(); }
+    if (env_int("FLASH_EC_VERIFY", 0))
+        for (int r = 0; r < ng; r++) W[r]->ec_verify("after decode");
+    if (env_int("FLASH_JOBCHK", 0)) {
+        for (int r = 0; r < ng; r++) { CUDA_CHECK(cudaSetDevice(devs[r])); CUDA_CHECK(cudaDeviceSynchronize()); W[r]->jobchk_report(); }
+    }
+    if (env_str("FLASH_EC_STEPS")) {  // per decode step: misses (all cards) and host-timed step ms
+        FILE* f = fopen(env_str("FLASH_EC_STEPS"), "w");
         std::vector<int> per;
         for (int r = 0; r < ng; r++) {
             const auto& sm = W[r]->ec_stats().step_miss;
@@ -775,10 +948,10 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < per.size(); i++) fprintf(f, "%d %.3f\n", per[i], i < g.size() ? g[i] : 0.f);
         fclose(f);
     }
-    if (getenv("FLASH_STATS")) {  // append routing counts ([49][512] int32) to the file
+    if (env_str("FLASH_STATS")) {  // append routing counts ([49][512] int32) to the file
         std::vector<int> stv;
         W[0]->get_stats(stv);
-        FILE* f = fopen(getenv("FLASH_STATS"), "ab");
+        FILE* f = fopen(env_str("FLASH_STATS"), "ab");
         fwrite(stv.data(), 4, stv.size(), f);
         fclose(f);
     }
@@ -789,4 +962,12 @@ int main(int argc, char** argv) {
     for (int t : gen_toks) printf(",%d", t);
     printf("\n");
     return 0;
+}
+catch (const std::exception& ex) {
+    fprintf(stderr,"flash_run: %s\n",ex.what());
+    return 1;
+}
+catch (...) {
+    fprintf(stderr,"flash_run: unknown startup failure\n");
+    return 1;
 }

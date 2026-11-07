@@ -267,6 +267,7 @@ __global__ void k_idx_prep_b(const float* __restrict__ ip, int ld, const bf16* _
     const int d = threadIdx.x, r0 = blockIdx.x * rps;
     float* tail = ttail[rslot[r0]];
     bf16* ikb = ikb0 + (size_t)(rbase[r0] / IDX_R) * IDX_HD;
+    int sl = -1;  // the slot of the rows being roped (multimodal positions)
     auto norm_rope = [&](float x, const bf16* w, int pos) {
         const float ss = block_sum<128>(x * x, red);
         x = x * rsqrtf(ss / IDX_HD + EPS) * (1.f + __bfloat162float(w[d]));
@@ -275,9 +276,9 @@ __global__ void k_idx_prep_b(const float* __restrict__ ip, int ld, const bf16* _
         __syncthreads();
         if (d < ROT) {
             const int i = d & 31;
-            const float f = (float)pos * powf((float)THETA, -2.f * i / ROT);
+            const float f = rope_freq(pos, i, sl);
             float sn, cs;
-            sincosf(f, &sn, &cs);
+            rope_sc(f, &sn, &cs);
             x = d < 32 ? xs[d] * cs - xs[d + 32] * sn : xs[d] * cs + xs[d - 32] * sn;
         }
         return x;
@@ -285,6 +286,7 @@ __global__ void k_idx_prep_b(const float* __restrict__ ip, int ld, const bf16* _
     for (int tt = 0; tt < rps; tt++) {
         const int t = r0 + tt;
         const int pos = rpos[t];
+        sl = rslot[t];
         for (int h = 0; h < IDX_NH; h++) iq[((size_t)t * IDX_NH + h) * IDX_HD + d] = norm_rope(ip[(size_t)t * ld + h * IDX_HD + d], qn, pos);
         const float rk = __bfloat162float(__float2bfloat16(ip[(size_t)t * ld + IDX_NH * IDX_HD + d]));
         tail[(pos & (IDX_TAIL - 1)) * IDX_HD + d] = rk;
@@ -379,14 +381,14 @@ __global__ void k_lk_scan_b(const int* __restrict__ hdb, const int* __restrict__
 }
 __global__ void k_lk_pick_b(const int* __restrict__ hdb, const int* __restrict__ hnb, size_t hstride, const int* __restrict__ segs,
                             int nseg, int k, int mmin, unsigned long long* __restrict__ best, int* __restrict__ svt,
-                            int* __restrict__ cnt) {
+                            int* __restrict__ cnt, const int* __restrict__ nolk) {
     const int s = threadIdx.x;
     if (s >= nseg) return;
     const unsigned long long b = best[s];
     best[s] = 0ull;
     const int len = (int)(b >> 32), j = (int)(b & 0xffffffffu), slot = segs[s];
     const int n = hnb[slot];
-    if (len < mmin) return;
+    if (len < mmin || (nolk && nolk[slot])) return;  // nolk: the slot's lookup drafts are off (loop guard)
     const int* hd = hdb + (size_t)slot * hstride;
     const int L = min(k, n - 1 - j);
     int* v = svt + slot * (MAXM + 1);
@@ -432,9 +434,14 @@ void Worker::ple_b(Layer& L, int li, int m, int rps) {
     flush_y(m);
     float* key = gates_;
     float* val = proj_;
-    xh_pack(pler_, H, H, m, pleh_, H, st_);
-    gemv_w4h(L.ple_key, pleh_, H, key, RW, m, st_);
-    gemv_w4h(L.ple_val, pleh_, H, val, H, m, st_);
+    if(format_==WeightFormat::Int8) {
+        rows8(L.ple_key8,pler_,H,key,RW,m,st_);
+        rows8(L.ple_val8,pler_,H,val,H,m,st_);
+    } else {
+        xh_pack(pler_, H, H, m, pleh_, H, st_);
+        gemv_w4h(L.ple_key, pleh_, H, key, RW, m, st_);
+        gemv_w4h(L.ple_val, pleh_, H, val, H, m, st_);
+    }
     float* gv = proj2_;
     float* gvn = yd_;
     k_ple_gate<<<dim3(HC, m), 256, 0, st_>>>(key, val, R_, L.ple_nk, L.ple_nq, L.ple_nc, gv, gvn);
@@ -445,13 +452,14 @@ void Worker::ple_b(Layer& L, int li, int m, int rps) {
 void Worker::gdn_b(Layer& L, int li, int m, int rps) {
     const int vl = p_.v1 - p_.v0, kl = p_.k1 - p_.k0;
     const int ch = 2 * kl * DK + vl * DV, ld = ch + vl * DV;
-    gemv_w4h(L.dn_in, xh_, H, proj_, ld, m, st_);
+    if(format_==WeightFormat::Int8) rows8(L.dn_in8,x_,H,proj_,ld,m,st_);
+    else gemv_w4h(L.dn_in, xh_, H, proj_, ld, m, st_);
     gemv_w16(L.dn_ab, x_, H, proj2_, 2 * vl, m, st_);
     float* cv = qbuf_;
     k_dn_conv_b<<<dim3((ch + 255) / 256, m / rps), 256, 0, st_>>>(proj_, ld, ch, L.conv_w, tab(TB_CH, li), tab(TB_CP, li), rslot_, bpn_,
                                                                  rps, cv);
     float* o = gates_;
-    static const int qkp = getenv("FLASH_DN_QK") ? atoi(getenv("FLASH_DN_QK")) : 9;  // precomputed q / k norms from m rows (0: off)
+    static const int qkp = env_int("FLASH_DN_QK", 9);  // precomputed q / k norms from m rows (0: off)
     if (qkp > 0 && m >= qkp) {
         k_dn_qk<<<dim3(m, kl + 1), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, proj2_, L.A, L.dtb, dnqk_, dngb_);
         k_dn_rec_bq<<<dim3(vl, 16, m / rps), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, dnqk_, dngb_, tab(TB_S, li), tab(TB_RP, li),
@@ -459,8 +467,10 @@ void Worker::gdn_b(Layer& L, int li, int m, int rps) {
     } else
     k_dn_rec_b<<<dim3(vl, 16, m / rps), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, proj2_, L.A, L.dtb, tab(TB_S, li), tab(TB_RP, li),
                                                        rslot_, bpn_, stepcs_, o, rps);
-    k_dn_out<<<dim3(vl, m), 128, 0, st_>>>(o, proj_ + ch, ld, L.dn_norm, vl, ah_, 2048);
-    gemv_w4h(L.dn_out, ah_, 2048, part_, H, m, st_);
+    k_dn_out<<<dim3(vl, m), 128, 0, st_>>>(o, proj_ + ch, ld, L.dn_norm, vl,
+        format_==WeightFormat::Int8?nullptr:ah_,vl*DV,format_==WeightFormat::Int8?ab_:nullptr);
+    if(format_==WeightFormat::Int8) rows8(L.dn_out8,ab_,vl*DV,part_,H,m,st_);
+    else gemv_w4h(L.dn_out, ah_, vl * DV, part_, H, m, st_);
     KCHK("gdn_b");
 }
 
@@ -469,15 +479,16 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     const int ql = p_.q1 - p_.q0;
     const int ld = L.qkv.n;
     const KvBase& kb = kvb_.at(kvi_.at(li));
-    gemv_w8_rows(L.qkv, x_, H, proj_, ld, m, st_);
+    if(format_==WeightFormat::Int8) rows8(L.qkv,x_,H,proj_,ld,m,st_);
+    else gemv_w8_rows(L.qkv, x_, H, proj_, ld, m, st_);
     gemv_w16_rows(L.idx, x_, H, proj2_, (IDX_NH + 1) * IDX_HD, m, st_);
     const int nqp = ql, qh0 = p_.q0;
     k_qsa_prep<<<dim3(nqp + 4, m), 256, 0, st_>>>(proj_, ld, L.q_norm, L.k_norm, posd_, qbuf_, kb.kc, kb.vc, kb.ks, kb.vs, p_, nqp,
-                                                   qh0, rp, rb);
+                                                   qh0, rp, rb, rs, kvmap(L));
     k_idx_prep_b<<<m / rps, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, rp, rb, rs, gates_, tab(TB_IT, li),
                                               kb.ikb, p_, rps);
     KCHK("qsa_b prep");
-    const int lbmax = rows_ / IDX_R;
+    const int lbmax = srows_ / IDX_R;
     Xchg xq;
     for (int g = 0; g < p_.ngpu; g++) { xq.recv[g] = xqpr_[g]; xq.flags[g] = xqpf_[g]; }
     xq.seq = xqseq_;
@@ -489,15 +500,17 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     xi.seq = xiseq_;
     xi.done = xidone_;
     k_idx_score<<<dim3((lbmax + 255) / 256, m), 256, 0, st_>>>(kb.ikb, gates_, posd_, p_, lbmax, iscore_, rp, rb);
-    k_idx_local<<<m, 1024, (size_t)lbmax * 4, st_>>>(iscore_, posd_, p_, lbmax, iloc_, rp);
+    if (idx_gk_) k_idx_local<true><<<m, 1024, 0, st_>>>(iscore_, posd_, p_, lbmax, iloc_, rp);
+    else k_idx_local<<<m, 1024, (size_t)lbmax * 4, st_>>>(iscore_, posd_, p_, lbmax, iloc_, rp);
     k_idx_send<<<p_.ngpu - 1, 256, 0, st_>>>(iloc_, m, xi, p_);
-    k_idx_select<<<m, 1024, 0, st_>>>(iscore_, iloc_, posd_, p_, lbmax, xi, isel_, insel_, rp);
+    k_idx_select<<<m, 1024, 0, st_>>>(iscore_, iloc_, posd_, p_, lbmax, xi, isel_, insel_, rp, idx_gk_, kvs_ ? L.kvp : KvPool(), rb,
+                                      kvs_ && m <= MAXM ? psel_ : nullptr);
     KCHK("qsa_b select");
     AttnDst d{};
     d.o[0] = attn_x_;
     for (int z = 1; z < dec_split_; z++) d.o[z] = attn_spl_ + (size_t)(z - 1) * XROWS * NQ * (HD + 2);
     k_qsa_dec<<<dim3(NKV, m, dec_split_), 128, QD_SMEM, st_>>>(qbuf_, kb.kc, kb.vc, kb.ks, kb.vs, posd_, d, p_, xq, isel_, insel_, lbmax,
-                                                               rp, rb);
+                                                               rp, rb, false, kvmap(L), kvs_ && m <= MAXM ? psel_ : nullptr);
     if (dec_split_ > 1) k_attn_merge<<<dim3(NQ, m), HD, 0, st_>>>(d, dec_split_);
     KCHK("qsa_b attn");
     Xchg xc;
@@ -508,20 +521,21 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     k_xsend<<<dim3(p_.ngpu - 1, std::min(16, (m + 3) / 4)), 256, 0, st_>>>(attn_x_, m, xc, p_);
     k_qsa_comb2<<<dim3(ql, m), HD, 0, st_>>>(attn_x_, m, proj_, ld, ab_, ql * HD, xc, p_, nqp * HD);
     KCHK("qsa_b comb");
-    gemv_w8_rows(L.o, ab_, ql * HD, part_, H, m, st_);
+    if(format_==WeightFormat::Int8) rows8(L.o,ab_,ql*HD,part_,H,m,st_);
+    else gemv_w8_rows(L.o, ab_, ql * HD, part_, H, m, st_);
 }
 
 // debug FLASH_BDUMP=prefix (FLASH_GRAPH=0): the residual of segment 0's rows after every mixer / MoE of a batched step
 // -> prefix.r<rank>.s<step> ([48][2][rps][10240] floats)
 void Worker::moe_dn_1w() {  // debug FLASH_MOE_DN_1W (see k_moe_dn)
-    if (!getenv("FLASH_MOE_DN_1W") || !atoi(getenv("FLASH_MOE_DN_1W"))) return;
+    if (!env_int("FLASH_MOE_DN_1W", 0)) return;
     CUDA_CHECK(cudaSetDevice(dev_));
     const int one = 1;
     CUDA_CHECK(cudaMemcpyToSymbol(g_moe_dn_1w, &one, 4));
 }
 
 void Worker::bdump(int li, int part, int m, int rps) {
-    static const char* pre = getenv("FLASH_BDUMP");
+    static const char* pre = env_str("FLASH_BDUMP");
     if (!pre) return;
     flush_y(m);
     CUDA_CHECK(cudaStreamSynchronize(st_));
@@ -552,6 +566,7 @@ void Worker::trunk_b(int m, const int* toks, int nseg, int rps) {
         hc_read(L.hcm, m, true);
         moe(L, m);
         hc_write(m);
+        steer_mark(li, rslot_);  // the layer output; per row its slot's vector
         bdump(li, 1, m, rps);
     }
     flush_y(m);
@@ -565,9 +580,14 @@ void Worker::trunk_b(int m, const int* toks, int nseg, int rps) {
 void Worker::mtp_core_b(int m, bool chain, const int* toks, int* out, const int* rp, const int* rb, const int* rs, int rps) {
     const float* hsrc = chain ? Rminb_ : Rsave_;
     k_mtp_prep<<<dim3(m, HC + 1), 256, 0, st_>>>(embed_, toks, hsrc, mtp_pre_e_, mtp_pre_h_, mtp_en_, mtp_hn_);
-    gemv_w8_rows(mtp_fce_, mtp_en_, H, mtp_fe_, H, m, st_);
-    for (int r0 = 0; r0 < m * HC; r0 += kMaxBatchRows)
-        gemv_w8(mtp_fch_, mtp_hn_ + (size_t)r0 * H, H, mtp_fh_ + (size_t)r0 * H, H, std::min(kMaxBatchRows, m * HC - r0), st_);
+    if(format_==WeightFormat::Int8) {
+        rows8(mtp_fce_,mtp_en_,H,mtp_fe_,H,m,st_);
+        rows8(mtp_fch_,mtp_hn_,H,mtp_fh_,H,m*HC,st_);
+    } else {
+        gemv_w8_rows(mtp_fce_, mtp_en_, H, mtp_fe_, H, m, st_);
+        for (int r0 = 0; r0 < m * HC; r0 += kMaxBatchRows)
+            gemv_w8(mtp_fch_, mtp_hn_ + (size_t)r0 * H, H, mtp_fh_ + (size_t)r0 * H, H, std::min(kMaxBatchRows, m * HC - r0), st_);
+    }
     k_mtp_comb<<<m, 512, 0, st_>>>(mtp_fe_, mtp_fh_, Rm_);
     float* Rt = R_;
     float* Rt2 = R2_;
@@ -606,6 +626,7 @@ void Worker::batch_body(int nseg, int k) {
     KCHK("batch meta");
     trunk_b(m, bvt_, nseg, rps);
     k_accept_b<<<1, 32, 0, st_>>>(bvt_, otok_, k, nseg, bseg_d_, bseg_d_ + MAXM, svp_, svh_, bacc_, bem_);
+    if (bsamp_) pen_commit_b(spslot_, bseg_d_, nseg, bem_, MAXM + 2, svp_, st_);
     if (has_mtp_) {
         mtp_core_b(m, false, otok_, motok_, rpos_, rbase_, rslot_, rps);
         k_draft0_b<<<1, 32, 0, st_>>>(motok_, bacc_, bdr_, nseg);
@@ -619,7 +640,7 @@ void Worker::batch_body(int nseg, int k) {
         const size_t hs = (size_t)max_ctx_ + 64;
         k_hist_add_b<<<1, 32, 0, st_>>>(hdb_, hnb_, hs, bseg_d_, nseg, bem_);
         k_lk_scan_b<<<dim3((unsigned)((hs + 255) / 256), nseg), 256, 0, st_>>>(hdb_, hnb_, hs, bseg_d_, lkbb_);
-        k_lk_pick_b<<<1, 32, 0, st_>>>(hdb_, hnb_, hs, bseg_d_, nseg, k, blk_min_, lkbb_, svt_, blkcnt_);
+        k_lk_pick_b<<<1, 32, 0, st_>>>(hdb_, hnb_, hs, bseg_d_, nseg, k, blk_min_, lkbb_, svt_, blkcnt_, nolk_d_);
         KCHK("batch lookup");
     }
     KCHK("batch step");
@@ -630,6 +651,12 @@ void Worker::set_bhist(int slot, const int* ids, int n) {
     CUDA_CHECK(cudaSetDevice(dev_));
     const size_t hs = (size_t)max_ctx_ + 64;
     n = std::min<int>(n, (int)hs);
+    std::vector<int> hv;
+    if (std::any_of(ids, ids + n, [](int t) { return t >= kImgToken; })) {  // image rows: <|image_pad|>
+        hv.assign(ids, ids + n);
+        for (int& t : hv) t = dev_tok(t);
+        ids = hv.data();
+    }
     CUDA_CHECK(cudaMemcpyAsync(hdb_ + (size_t)slot * hs, ids, (size_t)n * 4, cudaMemcpyHostToDevice, st_));
     CUDA_CHECK(cudaMemcpyAsync(hnb_ + slot, &n, 4, cudaMemcpyHostToDevice, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
@@ -644,6 +671,7 @@ void Worker::batch_launch(const int* slots, const int* bases, const int* lims, i
     for (int i = 0; i < nseg; i++) { bseg_h_[i] = slots[i]; bseg_h_[MAXM + i] = lims ? lims[i] : k; }
     ec_tick(0, 0);
     bnseg_ = nseg;
+    brps_ = k + 1;
     bslots_.assign(slots, slots + nseg);
     const bool con0 = con_;  // grammar masks belong to the bound slot's single steps (constrained slots never batch)
     con_ = false;
@@ -655,39 +683,32 @@ void Worker::batch_launch(const int* slots, const int* bases, const int* lims, i
     if (!ev0_) { CUDA_CHECK(cudaEventCreate(&ev0_)); CUDA_CHECK(cudaEventCreate(&ev1_)); }
     CUDA_CHECK(cudaEventRecord(ev0_, st_));
     // one graph per shape (not LRU-capped like the prefill caches: few shapes); eager the first time (lazy library
-    // allocations); an instantiate OOM drops the prefill graphs and retries, else the step runs eagerly
-    static const bool graphs = !getenv("FLASH_GRAPH") || atoi(getenv("FLASH_GRAPH"));
+    // allocations); an instantiate OOM drops every cached graph and retries, else the step runs eagerly
+    static const bool graphs = env_int("FLASH_GRAPH", 1);
     auto it = bgraphs_.find(key);
-    if (!graphs || dump_ || getenv("FLASH_BDUMP") || it == bgraphs_.end()) {
+    if (!graphs || dump_ || env_str("FLASH_BDUMP") || it == bgraphs_.end()) {
         if (graphs) bgraphs_[key] = nullptr;
         batch_body(nseg, k);
     } else {
+        bool ran = false;
         if (!it->second) {
-            cudaGraph_t g;
-            CUDA_CHECK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
-            batch_body(nseg, k);
-            CUDA_CHECK(cudaStreamEndCapture(st_, &g));
-            cudaError_t e = cudaGraphInstantiate(&it->second, g, 0);
-            if (e == cudaErrorMemoryAllocation) {
-                (void)cudaGetLastError();
-                CUDA_CHECK(cudaStreamSynchronize(st_));
-                for (auto* c : {&pgraphs_, &pbgraphs_}) {
-                    for (auto& kv : *c)
-                        if (kv.second) CUDA_CHECK(cudaGraphExecDestroy(kv.second));
-                    c->clear();
-                }
-                e = cudaGraphInstantiate(&it->second, g, 0);
-            }
-            CUDA_CHECK(cudaGraphDestroy(g));
-            if (e == cudaErrorMemoryAllocation) {
-                (void)cudaGetLastError();
-                it->second = nullptr;
+            if (graph_skip()) {  // after a failed retry (out of memory): no capture for a while
                 batch_body(nseg, k);
+                ran = true;
             } else {
-                CUDA_CHECK(e);
+                cudaGraph_t g;
+                CUDA_CHECK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
+                batch_body(nseg, k);
+                CUDA_CHECK(cudaStreamEndCapture(st_, &g));
+                // OOM: every cached graph of the card is dropped and the instantiate retried (flash_seq.cu)
+                if (!inst_graph(&it->second, g)) {
+                    batch_body(nseg, k);  // the captured work never ran
+                    ran = true;
+                }
+                CUDA_CHECK(cudaGraphDestroy(g));
             }
         }
-        if (it->second) CUDA_CHECK(cudaGraphLaunch(it->second, st_));
+        if (!ran && !(it->second && launch_graph(it->second))) batch_body(nseg, k);
     }
     if (bsamp_) CUDA_CHECK(cudaMemcpyAsync(sp_, spslot_ + cur_slot_, sizeof(SampleParams), cudaMemcpyDeviceToDevice, st_));
     con_ = con0;
@@ -711,7 +732,7 @@ void Worker::batch_finish(int* out, int* cnt) {
         set_slot_prev_m(bslots_[i], e[0]);
     }
     nf_check("batch step", 0);
-    static const bool js = getenv("FLASH_JOBSTAT") && atoi(getenv("FLASH_JOBSTAT"));
+    static const bool js = env_int("FLASH_JOBSTAT", 0);
     if (js && bgpu_ms_.size() % 50 == 0) {  // mean expert-group jobs per MoE call on this card, by row count
         unsigned long long st[MAXM + 1][2];
         CUDA_CHECK(cudaMemcpyFromSymbol(st, g_jobstat, sizeof st));

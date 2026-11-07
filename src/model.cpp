@@ -1,3 +1,4 @@
+#include "env.h"
 #include <unistd.h>
 #include <chrono>
 #include "model.h"
@@ -122,7 +123,11 @@ void Worker::add_slot() {
         ss.eos0 = c_.eos;
         ss.eos1 = c_.eos2;
         sl.sp = (SampleParams*)dalloc(sizeof(SampleParams), false);
+        sl.pen = (PenState*)dalloc(pen_state_bytes(c_.vocab), false);
+        pen_reset(sl.pen, c_.vocab, nullptr, 0, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
         SampleParams d{1.f, 1.f, kTopK, 0.f, 0, 0};
+        d.pen = sl.pen;
         CUDA_CHECK(cudaMemcpy(sl.sp, &d, sizeof(d), cudaMemcpyHostToDevice));
         const size_t mw = mask_words() * (kMaxSpecK + 1);
         sl.mask = (unsigned*)dalloc(mw * 4, false);
@@ -633,7 +638,7 @@ void Worker::ce_loop() {
             ce_q_.pop_front();
         }
         if (c.stop) return;
-        static const bool dbgce = getenv("QE_CE_DEBUG") != nullptr;
+        static const bool dbgce = env_str("QE_CE_DEBUG") != nullptr;
         if (dbgce && c.seq < 4) fprintf(stderr, "ce copy thread dev %d seq %u: %zu B -> %p, %zu B -> %p\n", device, c.seq, c.cp[0].bytes, c.cp[0].dst, c.cp[1].bytes, c.cp[1].dst);
         for (int j = 0; j < 2; j++) {
             if (c.peer[j] < 0) continue;
@@ -710,12 +715,15 @@ W4 Worker::load_w4(const SafeTensors& st, const std::vector<RowSpec>& rows, int 
         const TensorInfo& s = st.get(r.name + ".weight_scale");
         CHECK(q.shape[1] * 8 == K, "K mismatch in %s", r.name.c_str());
         const int h = r.r1 - r.r0;
-        CUDA_CHECK(cudaMemcpy2D(tq + (size_t)off * (kl / 8), kl / 2,
-                                q.data + ((size_t)r.r0 * (K / 8) + c0 / 8) * 4, K / 2, kl / 2, h,
-                                cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy2D(ts + (size_t)off * (kl / 128), kl / 128 * 2,
-                                s.data + ((size_t)r.r0 * (K / 128) + c0 / 128) * 2, K / 128 * 2,
-                                kl / 128 * 2, h, cudaMemcpyHostToDevice));
+        // H2D on the stream of the repack (as the Flash-Next loaders, qfn_prefill_r4): a plain cudaMemcpy2D from the
+        // pageable (mmapped) file runs on the legacy stream and may return before its DMA lands, and `stream` is
+        // non-blocking: the repack could read the reused scratch while it still held the previous tensor
+        CUDA_CHECK(cudaMemcpy2DAsync(tq + (size_t)off * (kl / 8), kl / 2,
+                                     q.data + ((size_t)r.r0 * (K / 8) + c0 / 8) * 4, K / 2, kl / 2, h,
+                                     cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpy2DAsync(ts + (size_t)off * (kl / 128), kl / 128 * 2,
+                                     s.data + ((size_t)r.r0 * (K / 128) + c0 / 128) * 2, K / 128 * 2,
+                                     kl / 128 * 2, h, cudaMemcpyHostToDevice, stream));
         off += h;
     }
     W4 w;
@@ -758,9 +766,9 @@ bf16* Worker::gather_bf16(const SafeTensors& st, const std::vector<RowSpec>& row
     for (auto& r : rows) {
         const TensorInfo& t = st.get(r.name);
         CHECK(t.dtype == "BF16" && t.shape[1] == K, "w16 %s", r.name.c_str());
-        CUDA_CHECK(cudaMemcpy2D(tmp + (size_t)off * kl, (size_t)kl * 2,
-                                t.data + ((size_t)r.r0 * K + c0) * 2, (size_t)K * 2,
-                                (size_t)kl * 2, r.r1 - r.r0, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy2DAsync(tmp + (size_t)off * kl, (size_t)kl * 2,
+                                     t.data + ((size_t)r.r0 * K + c0) * 2, (size_t)K * 2,
+                                     (size_t)kl * 2, r.r1 - r.r0, cudaMemcpyHostToDevice, stream));  // ordered with the consumer
         off += round_up(r.r1 - r.r0, pad_to);
     }
     *n_out = n;
@@ -806,8 +814,7 @@ Lin Worker::load_lin(const SafeTensors& st, const std::vector<RowSpec>& rows, in
 void Worker::load_mtp(const SafeTensors& st) {
     const int H = c_.hidden;
     const std::string a = "mtp.layers.0.self_attn.", l = "mtp.layers.0.";
-    const char* env = getenv("QE_MTP_W4");
-    const bool w4 = env ? atoi(env) != 0 : true;
+    const bool w4 = env_int("QE_MTP_W4", 1) != 0;
     mtp_.fc = load_lin(st, {{"mtp.fc.weight", 0, H}}, 16, w4, p_.fc_k.b, p_.fc_k.e);
     mtp_.qkv = load_lin(st,
                         {{a + "q_proj.weight", p_.q_heads.b * 512, p_.q_heads.e * 512},
@@ -865,8 +872,8 @@ void Worker::load(const SafeTensors& st, const SafeTensors* mtp_st, const bf16* 
     gemv_workspace_init();  // wide-GEMV scratch (also counted before slot planning)
     // ~7 MB of VRAM per decode-step graph; GPU headroom after the slots is ~1 GB on a card
     // that also drives a desktop
-    spec_graphs_.cap = getenv("QE_GRAPHS_SPEC") ? atoi(getenv("QE_GRAPHS_SPEC")) : 64;
-    batch_graphs_.cap = getenv("QE_GRAPHS_BATCH") ? atoi(getenv("QE_GRAPHS_BATCH")) : 24;
+    spec_graphs_.cap = env_int("QE_GRAPHS_SPEC", 64);
+    batch_graphs_.cap = env_int("QE_GRAPHS_BATCH", 24);
     graphs_.cap = 16;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     {
@@ -876,13 +883,13 @@ void Worker::load(const SafeTensors& st, const SafeTensors* mtp_st, const bf16* 
         CUDA_CHECK(cudaStreamCreateWithFlags(&pf_stream_, cudaStreamNonBlocking));
         // L2 prefetch of the next weights beside each decode all-reduce: default off since the RS+AG all-reduce
         // (8x19K 18,19 -> 17,86 ms/step with 0; n=1 4K 11,44 vs 11,45); QE_PF_MB=5 restores the old 5 MB
-        pf_bytes_ = (size_t)(getenv("QE_PF_MB") ? atof(getenv("QE_PF_MB")) : 0.0) * 1e6;
+        pf_bytes_ = (size_t)(env_double("QE_PF_MB", 0.0)) * 1e6;
         evs_.resize(16);
         for (auto& e : evs_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     }
     embed_ = embed_mapped;
-    if (const char* e = getenv("QE_KV_FP8")) kv_fp8_ = atoi(e) != 0;
-    if (const char* e = getenv("QE_GLU")) glu_ = atoi(e) != 0;
+    if (env_set("QE_KV_FP8")) kv_fp8_ = env_int("QE_KV_FP8", kv_fp8_) != 0;
+    if (env_set("QE_GLU")) glu_ = env_int("QE_GLU", glu_) != 0;
     attention_init();
     attention_prefill_init();
     dn_chunk_init();
@@ -907,9 +914,9 @@ void Worker::load(const SafeTensors& st, const SafeTensors* mtp_st, const bf16* 
     ash_.ob = p_.o_heads.b - p_.q_heads.b;
     ash_.no = p_.o_heads.size();
     ow_ = ash_.no * 256;
-    ash_.dchunk_min = getenv("QE_DEC_CHUNK_MIN") ? atoi(getenv("QE_DEC_CHUNK_MIN")) : -1;
-    if (const char* e = getenv("QE_KV_XDIV")) ash_.xdiv = atoi(e);
-    if (const char* e = getenv("QE_KV_XSKIP")) ash_.xskip = atoi(e);
+    ash_.dchunk_min = env_int("QE_DEC_CHUNK_MIN", -1);
+    if (env_set("QE_KV_XDIV")) ash_.xdiv = env_int("QE_KV_XDIV", ash_.xdiv);
+    if (env_set("QE_KV_XSKIP")) ash_.xskip = env_int("QE_KV_XSKIP", ash_.xskip);
     set_plan(p_);
     dsh_ = {};
     dsh_.nk = p_.k_heads.size();
@@ -995,7 +1002,7 @@ void Worker::load(const SafeTensors& st, const SafeTensors* mtp_st, const bf16* 
             L.dn.norm_w = load_bf16(st, a + "norm.weight", -1, -1);
             dn_slot_floats_ = (size_t)dsh_.nv * 128 * 128;
             // lazy state writes of single-row steps (dn_lazy_of): state written every T-th step
-            dsh_.lazy_t = getenv("QE_DN_LAZY") ? atoi(getenv("QE_DN_LAZY")) : 3;
+            dsh_.lazy_t = env_int("QE_DN_LAZY", 3);
         }
         L.gate_up = load_w4(st,
                             {{pre + "mlp.gate_proj", p_.inter.b, p_.inter.e},
@@ -1006,8 +1013,7 @@ void Worker::load(const SafeTensors& st, const SafeTensors* mtp_st, const bf16* 
     final_norm_ = load_bf16(st, "model.language_model.norm.weight", -1, -1);
     if (mtp_st) {
         load_mtp(*mtp_st);
-        const char* env = getenv("QE_DRAFT_HEAD_W4");
-        const bool w4 = env ? atoi(env) != 0 : true;
+        const bool w4 = env_int("QE_DRAFT_HEAD_W4", 1) != 0;
         if (draft_ids.empty()) {
             draft_head_ = load_lin(st, {{"lm_head.weight", p_.vocab.b, p_.vocab.e}}, 16, w4);
             draft_v_ = p_.vocab.size();
@@ -1020,7 +1026,7 @@ void Worker::load(const SafeTensors& st, const SafeTensors* mtp_st, const bf16* 
             for (int i = 0; i < n; i++)
                 memcpy(&rows[(size_t)i * K], t.data + (size_t)draft_ids[i] * K * 2, (size_t)K * 2);
             bf16* tmp = (bf16*)g_scratch_q.get((size_t)n * K * 2);
-            CUDA_CHECK(cudaMemcpy(tmp, rows.data(), rows.size() * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpyAsync(tmp, rows.data(), rows.size() * 2, cudaMemcpyHostToDevice, stream));  // ordered with the quantize
             draft_head_.is4 = w4;
             if (w4) {
                 int32_t* q = (int32_t*)g_scratch_s.get((size_t)n * K / 2 + (size_t)n * (K / 128) * 2);
@@ -1048,9 +1054,8 @@ void Worker::load(const SafeTensors& st, const SafeTensors* mtp_st, const bf16* 
     }
     {
         // INT8 (group 128, like GGUF Q8_0) halves the largest per-token read; QE_HEAD_W8=0 keeps bf16
-        const char* e = getenv("QE_HEAD_W8");
         const std::vector<RowSpec> rows = {{"lm_head.weight", p_.vocab.b, p_.vocab.e}};
-        if (e && atoi(e) == 0) {
+        if (env_int("QE_HEAD_W8", 1) == 0) {
             lm_head_.f = load_w16(st, rows, 16);
         } else {
             int n, k;
@@ -1109,7 +1114,7 @@ void Worker::load(const SafeTensors& st, const SafeTensors* mtp_st, const bf16* 
        // during a full-attention layer: K int8 [nkv][w][256] in dno_, V fp16 [nkv][w][256] in conv_out_
         const size_t kb = (size_t)M * dsh_.nv * 128 * 4, vb = (size_t)M * dn_ch_ * 4;
         int w = (int)std::min(kb / ((size_t)ash_.nkv * 256), vb / ((size_t)ash_.nkv * 512)) / 64 * 64;
-        static const int wmax = getenv("QE_PATTN_KVW") ? atoi(getenv("QE_PATTN_KVW")) : 1 << 30;
+        static const int wmax = env_int("QE_PATTN_KVW", 1 << 30);
         w = std::min(w, wmax);
         if (w >= 4096) {
             ash_.kvq = (uint8_t*)dno_;
@@ -1123,7 +1128,7 @@ void Worker::load(const SafeTensors& st, const SafeTensors* mtp_st, const bf16* 
         struct Reg { char* p; size_t cap, used; };
         const int nkv = ash_.nkv, qt_max = kChunk / 128;
         const size_t qf_b = (size_t)qt_max * ash_.nq * 8 * 8 * 32 * 16, qs_b = (size_t)qt_max * ash_.nq * 128 * 4;
-        static const int wenv = getenv("QE_PATTN_KVW2") ? atoi(getenv("QE_PATTN_KVW2")) : 32768;
+        static const int wenv = env_int("QE_PATTN_KVW2", 32768);
         for (int w = wenv / 1024 * 1024; w >= 4096; w -= 1024) {
             std::vector<Reg> regs = {{(char*)conv_out_, (size_t)M * dn_ch_ * 4, 0},
                                      {(char*)dno_, (size_t)M * dsh_.nv * 128 * 4, 0},
@@ -1202,7 +1207,7 @@ void Worker::load(const SafeTensors& st, const SafeTensors* mtp_st, const bf16* 
     }
     ready_ = (unsigned*)dalloc(4096 * 4, false);
     CUDA_CHECK(cudaMemset(ready_, 0, 4096 * 4));
-    if (const char* e = getenv("QE_LL")) use_ll_ = atoi(e) != 0;
+    if (env_set("QE_LL")) use_ll_ = env_int("QE_LL", use_ll_) != 0;
     CUDA_CHECK(cudaMemset(ctr_.bar, 0, 8));
     CUDA_CHECK(cudaMemset(ctr_.seq, 0, 4));
     CUDA_CHECK(cudaMemset(ctr_.done, 0, 8));
@@ -1267,8 +1272,32 @@ void Worker::snapshot_restore(const void* src) {
 void Worker::set_sampling(const SampleParams& p, bool on) {
     CUDA_CHECK(cudaSetDevice(device));
     SeqSlot& sl = slots_.at(cur_slot_);
-    CUDA_CHECK(cudaMemcpy(sl.sp, &p, sizeof(p), cudaMemcpyHostToDevice));
+    SampleParams h = p;
+    h.presence = h.frequency = 0.f;
+    h.pen = sl.pen;
+    CUDA_CHECK(cudaMemcpy(sl.sp, &h, sizeof(h), cudaMemcpyHostToDevice));
     sl.sampling = sampling = on;
+}
+
+void Worker::set_penalty(float presence, float frequency, const int* seed, int n) {
+    CUDA_CHECK(cudaSetDevice(device));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    SeqSlot& sl = slots_.at(cur_slot_);
+    if (presence != 0.f || frequency != 0.f) {
+        if (!pseed_d_) pseed_d_ = (int*)dalloc((size_t)kPenSeedMax * 4, false);
+        n = std::max(0, std::min(n, kPenSeedMax));
+        if (n > 0) CUDA_CHECK(cudaMemcpy(pseed_d_, seed, (size_t)n * 4, cudaMemcpyHostToDevice));
+        pen_reset(sl.pen, c_.vocab, pseed_d_, n, stream);
+    }
+    const float pf[2] = {presence, frequency};
+    CUDA_CHECK(cudaMemcpyAsync((char*)sl.sp + offsetof(SampleParams, presence), pf, 8, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+void Worker::pen_host(const int* toks, int n, int pos) {
+    CUDA_CHECK(cudaSetDevice(device));
+    const SampleParams* p = slots_.at(cur_slot_).sp;
+    for (int i = 0; i < n; i += 16) pen_commit_host(p, toks + i, std::min(16, n - i), pos + i, stream);
 }
 
 void Worker::set_constrained(int i, bool on) {
@@ -1332,7 +1361,7 @@ void Worker::dn_dump(const char* tag, int m) {
 }
 
 void Worker::run(int m, bool logits) {
-    static const bool dump = getenv("QE_DN_DUMP") && atoi(getenv("QE_DN_DUMP"));
+    static const bool dump = env_int("QE_DN_DUMP", 0);
     if (dump && rank == 0) dn_dump("before", m);
     run_(m, logits);
     if (dump && rank == 0) dn_dump("after", m);
@@ -1387,7 +1416,7 @@ void Worker::forward(int m, bool logits, bool spec) {
             mm4(L.fa.o, act_, qw, partial_, H, m, st, (m <= kMaxGemvTokens || (spec && m <= kPendRows)) ? xha : nullptr, qw);
         } else {
             const size_t abs = (size_t)kChunk * 2 * dsh_.ab_pad;
-            static const bool ab_par = !getenv("QE_AB_PAR") || atoi(getenv("QE_AB_PAR"));
+            static const bool ab_par = env_int("QE_AB_PAR", 1);
             if (early_in) {  // dn_in runs on pf_stream_ (allreduce_early): ab here, then join
                 gemv_w16h(L.dn.abh, xhx, H, ab_, 2 * dsh_.ab_pad, m, st, kAbSplits, abs);
                 early_join();
@@ -1441,9 +1470,13 @@ void Worker::forward(int m, bool logits, bool spec) {
         const bf16* next_norm = i + 1 < c_.layers ? layers_[i + 1].in_norm : final_norm_;
         const W4* nxt = nullptr;
         if (i + 1 < c_.layers) nxt = layers_[i + 1].full ? &layers_[i + 1].fa.qkv : &layers_[i + 1].dn.in;
-        early_in = nxt && !debug_hidden && allreduce_early(m, next_norm, *nxt, proj_, proj_ld_, nullptr, 0,
-                                                           layers_[i + 1].full, layers_[i + 1].full ? 2 : 4);
-        if (!early_in) allreduce_pf(resid_, m, next_norm, xn_, nxt);
+        // the layer output: its steering (fused into the all-reduce; the early-GEMV all-reduce has no hook)
+        const SteerArg sa = steer_arg(i, cur_slot_);
+        early_in = nxt && !debug_hidden && sa.li < 0 && !cap_ &&
+                   allreduce_early(m, next_norm, *nxt, proj_, proj_ld_, nullptr, 0, layers_[i + 1].full,
+                                   layers_[i + 1].full ? 2 : 4);
+        if (!early_in) allreduce_pf(resid_, m, next_norm, xn_, nxt, sa.li >= 0 ? &sa : nullptr);
+        if (cap_) capture_rows(i, m);
         if (debug_hidden) {
             CUDA_CHECK(cudaMemcpyAsync(debug_hidden + (size_t)i * m * H, resid_,
                                        (size_t)m * H * 4, cudaMemcpyDeviceToHost, st));
@@ -1479,7 +1512,7 @@ bf16* Worker::xn_bf16(bf16* xn, int m, const W4* next) {
 // 1 alone is read as "all" (7)
 static int early_gemv_mask() {
     static const int v = [] {
-        const int e = getenv("QE_EARLY_GEMV") ? atoi(getenv("QE_EARLY_GEMV")) : 0;
+        const int e = env_int("QE_EARLY_GEMV", 0);
         return e == 1 ? 7 : e;
     }();
     return v;
@@ -1487,12 +1520,12 @@ static int early_gemv_mask() {
 
 bool Worker::allreduce_early(int m, const bf16* norm, const W4& w, float* y, int ldy, __half* yh, int ldyh,
                              bool join, int site) {
-    static const int ll16 = getenv("QE_LL16") ? atoi(getenv("QE_LL16")) : 1;
-    static const int ranks = getenv("QE_EARLY_RANKS") ? atoi(getenv("QE_EARLY_RANKS")) : 7;  // GPUs using it
+    static const int ll16 = env_int("QE_LL16", 1);
+    static const int ranks = env_int("QE_EARLY_RANKS", 7);  // GPUs using it
     if (!(early_gemv_mask() & site) || !((ranks >> rank) & 1) || !h16_ || ngpu_ < 2 || m > 8 || !use_ll_ || ll16 <= 0 || m < ll16 || !xh_xn_)
         return false;
-    static const int depth = getenv("QE_EARLY_DEPTH") ? atoi(getenv("QE_EARLY_DEPTH")) : -1;
-    static const bool fused = getenv("QE_EARLY_FUSED") ? atoi(getenv("QE_EARLY_FUSED")) != 0 : true;
+    static const int depth = env_int("QE_EARLY_DEPTH", -1);
+    static const bool fused = env_set("QE_EARLY_FUSED") ? env_int("QE_EARLY_FUSED", true) != 0 : true;
     if (fused && !comm_.p2p) return false;
     const int ll = next_ll(m);
     if (ll < 0) return false;
@@ -1540,11 +1573,12 @@ void Worker::early_join() {
     if (early_join_ev_) CUDA_CHECK(cudaStreamWaitEvent(stream, early_join_ev_, 0));
 }
 
-void Worker::allreduce_pf(float* resid, int m, const bf16* norm, bf16* xn, const W4* next) {
+void Worker::allreduce_pf(float* resid, int m, const bf16* norm, bf16* xn, const W4* next, const SteerArg* sa) {
     const int ll = next_ll(m);
     if (!next || pf_bytes_ == 0 || m > rows_cap_) {
         allreduce_add(resid, partial_, m, c_.hidden, comm_, rank, ctr_, stream, norm, c_.eps,
-                      xn_bf16(xn, m, next), ll, false, xn == xn_ && m <= rows_cap_ ? xh_xn_ : nullptr);
+                      xn_bf16(xn, m, next), ll, false, xn == xn_ && m <= rows_cap_ ? xh_xn_ : nullptr, false, 0, false,
+                      nullptr, sa);
         return;
     }
     cudaEvent_t fork = ev(), join = ev();
@@ -1553,7 +1587,8 @@ void Worker::allreduce_pf(float* resid, int m, const bf16* norm, bf16* xn, const
     prefetch_l2(*next, pf_bytes_, pf_stream_);
     CUDA_CHECK(cudaEventRecord(join, pf_stream_));
     allreduce_add(resid, partial_, m, c_.hidden, comm_, rank, ctr_, stream, norm, c_.eps,
-                  xn_bf16(xn, m, next), ll, false, xn == xn_ && m <= rows_cap_ ? xh_xn_ : nullptr);
+                  xn_bf16(xn, m, next), ll, false, xn == xn_ && m <= rows_cap_ ? xh_xn_ : nullptr, false, 0, false,
+                  nullptr, sa);
     CUDA_CHECK(cudaStreamWaitEvent(stream, join, 0));
 }
 
@@ -1663,7 +1698,13 @@ void Worker::forward_batch(const std::vector<int>& slots, const std::vector<int>
         const W4* nxt = nullptr;
         if (li + 1 < c_.layers)
             nxt = layers_[li + 1].full ? &layers_[li + 1].fa.qkv : &layers_[li + 1].dn.in;
-        allreduce_pf(resid_, M, next_norm, xn_, nxt);
+        SteerArg sa = steer_arg(li, 0);  // the layer output; each row its sequence's slot (fixed by the graph key)
+        if (sa.li >= 0) {
+            sa.nrs = M;
+            for (size_t i = 0; i < slots.size(); i++)
+                for (int j = 0; j < ms[i]; j++) sa.rs[r0[i] + j] = (unsigned char)slots[i];
+        }
+        allreduce_pf(resid_, M, next_norm, xn_, nxt, sa.li >= 0 ? &sa : nullptr);
     }
     for (size_t i = 0; i < slots.size(); i++)  // grammar-constrained sequences: a mask per row
         if (slots_[slots[i]].constrained)
@@ -1822,7 +1863,7 @@ void Worker::run_spec_batch(const std::vector<int>& slots, const std::vector<int
         std::vector<SpecState> v(n);
         // acceptance of all sequences in one launch (QE_SPEC_BATCH=0: one launch per sequence; same
         // arithmetic): 32 serial single-thread launches cost 0.3 ms per step at n = 32
-        static const bool sb = !getenv("QE_SPEC_BATCH") || atoi(getenv("QE_SPEC_BATCH"));
+        static const bool sb = env_int("QE_SPEC_BATCH", 1);
         AcceptBatch ab;
         ab.n = sb ? n : 0;
         ab.m = M;
@@ -1926,7 +1967,7 @@ void Worker::run_spec_batch(const std::vector<int>& slots, const std::vector<int
         tcap_tot += std::chrono::duration<double, std::milli>(tcap1 - tcap0).count();
         CUDA_CHECK(cudaGraphDestroy(g));
         batch_graphs_.put(key, bge);
-        static const bool stats = getenv("QE_GRAPH_STATS") && atoi(getenv("QE_GRAPH_STATS"));
+        static const bool stats = env_int("QE_GRAPH_STATS", 0);
         if (stats) {  // capture + instantiate cost of batch graphs (rank 0)
             static int cnt = 0;
             static double tot = 0;
@@ -1961,7 +2002,7 @@ static std::string batch_skey(const std::string& key) {
 }
 
 bool Worker::batch_update(const std::string& key, cudaGraph_t g, cudaGraphExec_t* out) {
-    static const bool on = !getenv("QE_GRAPH_UPDATE") || atoi(getenv("QE_GRAPH_UPDATE"));
+    static const bool on = env_int("QE_GRAPH_UPDATE", 1);
     if (!on) return false;
     const std::string sk = batch_skey(key);
     // the least recently used cached graph of the same structure that is not (maybe) in flight
@@ -1993,7 +2034,7 @@ void Worker::head_topk(const Lin& w, const bf16* x, int m) {
 }
 
 int dec38_max() {
-    static const int v = getenv("QE_DEC38_MAX") ? atoi(getenv("QE_DEC38_MAX")) : kD8RsMax;
+    static const int v = env_int("QE_DEC38_MAX", kD8RsMax);
     return v;
 }
 
@@ -2010,7 +2051,7 @@ AttnShape Worker::layer_shape(const Layer* L, int win) const {
     if (!L && a.fp8) a.win = win;
     // QE_DEC_CHUNK_MIN: fp8 decode split rule (default -1 = ~38 splits up to 52K keys; 0 = old L/82; N > 0 = old
     // rule with >= N keys per split). Length-only, so it never breaks MTP == greedy / batched == alone.
-    static const int dcm = getenv("QE_DEC_CHUNK_MIN") ? atoi(getenv("QE_DEC_CHUNK_MIN")) : -1;
+    static const int dcm = env_int("QE_DEC_CHUNK_MIN", -1);
     a.dchunk_min = dcm;
     a.d38max = dec38_max();
     a.d8rs = L && attn_rs_ ? 1 : 0;
@@ -2156,19 +2197,23 @@ void Worker::forward_prefill(int m, bool logits) {
     const int g_gu = gemm_i8_prequant_group(H, true), g_in = gemm_i8_prequant_group(H, false);
     const bool of_v2 = gemm_i8_variant() >= 2;
     // copy-engine all-reduce (QE_AR_CE): both micro-batches deferred, 3 GPUs (two peers per GPU)
-    const bool ce_on = env_int("QE_AR_CE", 1) && ngpu_ == 3 && ce_ar_ok(comm_, mbs[0], H, r0s[0]) &&
+    const bool ce_on = env_int("QE_AR_CE", 1) && comm_.xfer != kXferP2P && ngpu_ == 3 && ce_ar_ok(comm_, mbs[0], H, r0s[0]) &&
                        ce_ar_ok(comm_, mbs[1], H, r0s[1]) && defer_ok[0] && defer_ok[1];
     // owner finish on the SM all-reduce (QE_AR_OWNFIN, off: slower) or on the copy-engine one (QE_AR_CEOF)
     // (merge prefill-night-combo: the CE finish kernel writes only the gemm_i8t record layout (variant 1); the SM
     // owner finish of prefill-rest-x-gemm writes both, as before)
-    const bool of_on = (env_int("QE_AR_OWNFIN", 0) || (ce_on && env_int("QE_AR_CEOF", 0))) && defer_ok[0] &&
+    // (not with steering vectors loaded: the owner-finished tail has no steering hook)
+    const bool of_on = !steer_w_ && (env_int("QE_AR_OWNFIN", 0) || (ce_on && env_int("QE_AR_CEOF", 0))) && defer_ok[0] &&
                        defer_ok[1] && allreduce_ownfin_ok(comm_, H) &&
                        (ce_on ? gemm_i8_variant() == 1 : gemm_i8_variant() >= 1) && g_gu > 0 && g_in > 0 &&
                        !(dbg_skip() & 1);
     int pending_G[2] = {0, 0};
     bool pending_wxn[2] = {false, false};
+    SteerArg pending_sa[2];  // the layer-output steering of a deferred all-reduce (applied by its finish)
     xbf_[0] = xbf_[1] = nullptr;
-    auto reduce = [&](int b, const bf16* norm, bool glu_next, bool i8only) {  // all-reduce rows of b on the comm stream
+    // all-reduce rows of b on the comm stream; sli: the layer whose output these rows are (steering), else -1
+    auto reduce = [&](int b, const bf16* norm, bool glu_next, bool i8only, int sli = -1) {
+        const SteerArg sa = steer_arg(sli, cur_slot_);
         // copy-engine AR with fp32 partials: pack them to bf16 on this stream with all SMs (~20 us; on a
         // few comm-stream blocks it took ~230 us and slowed the concurrent kernels)
         const bool ce_pack_main = ce_on && !pb[b] && !(dbg_skip() & 64) && (of_on || env_int("QE_CE_PACK_MAIN", 1));
@@ -2246,14 +2291,16 @@ void Worker::forward_prefill(int m, bool logits) {
             ce_take_wait(seq, 1, cs);  // all sums landed
         } else {
             allreduce_add(resid_ + o, part, mbs[b], H, comm_, rank, ctr_, cs, norm, eps,
-                          xn_ + o, -1, true, nullptr, defer_ok[b], r0s[b], pb[b], of_on ? &of : nullptr);
+                          xn_ + o, -1, true, nullptr, defer_ok[b], r0s[b], pb[b], of_on ? &of : nullptr,
+                          !defer_ok[b] && sa.li >= 0 ? &sa : nullptr);
         }
         if (of_on) { pending[b] = norm; pending_G[b] = of.G; pending_wxn[b] = of.wxn; }
         else if (defer_ok[b]) { pending[b] = norm; pending_glu[b] = glu_next; pending_i8only[b] = i8only && !arf_xn; }
+        pending_sa[b] = defer_ok[b] ? sa : SteerArg();
         ready[b] = ev();
         CUDA_CHECK(cudaEventRecord(ready[b], cs));
     };
-    static const bool nowait = getenv("QE_DBG_NOWAIT") != nullptr;
+    static const bool nowait = env_str("QE_DBG_NOWAIT") != nullptr;
     auto wait = [&](int b) {
         if (ready[b] && !nowait && !(dbg_skip() & 32)) CUDA_CHECK(cudaStreamWaitEvent(st, ready[b], 0));
         if (pending[b] && of_on) {  // the owners wrote the rows into this GPU's receive buffers
@@ -2276,7 +2323,8 @@ void Worker::forward_prefill(int m, bool logits) {
             // the W4A8 GEMM consuming these rows takes its int8 input straight from this kernel
             gemm_i8_prequant(xn_ + o, mbs[b], H, r0s[b], pending_glu[b], &xq, &xsc, &G, &ctr);
             allreduce_finish(resid_ + o, (dbg_skip() & 1) ? 1 : mbs[b], H, comm_, rank, pending[b], eps, xn_ + o, r0s[b], st, xq, xsc, G,
-                             xq ? ctr : nullptr, !(xq && pending_i8only[b]));
+                             xq ? ctr : nullptr, !(xq && pending_i8only[b]), pending_sa[b].li >= 0 ? &pending_sa[b] : nullptr);
+            pending_sa[b] = SteerArg();
             pending[b] = nullptr;
         }
     };
@@ -2304,7 +2352,7 @@ void Worker::forward_prefill(int m, bool logits) {
             matmul_part(L.down, act, I, mbs[b], r0s[b], pb[b]);
             // next mixer input: full attention reads only the int8 copy (qkv GEMM), DeltaNet also
             // the bf16 rows (ab projection), the final norm feeds lm_head / MTP in bf16
-            reduce(b, next_norm, false, i + 1 < c_.layers && layers_[i + 1].full);
+            reduce(b, next_norm, false, i + 1 < c_.layers && layers_[i + 1].full, i);
         }
     }
     wait(0);
@@ -2336,8 +2384,7 @@ void Worker::head(const Lin& w, const bf16* x, int m, int* out, bool draft) {
 // they only affect which tokens are proposed, never the output. QE_MTP_WINDOW sets it (default:
 // the dec8_first rule, i.e. 32K beyond 144K); QE_MTP_WINDOW2 overrides it for these passes only.
 static int mtp_draft_win() {
-    static const int w = getenv("QE_MTP_WINDOW2") ? atoi(getenv("QE_MTP_WINDOW2"))
-                       : getenv("QE_MTP_WINDOW")  ? atoi(getenv("QE_MTP_WINDOW"))  : -1;
+    static const int w = env_int("QE_MTP_WINDOW2", env_int("QE_MTP_WINDOW", -1));
     return w;
 }
 
@@ -2495,8 +2542,86 @@ void Worker::mtp_forward_prefill(int m, bool logits) {
 }
 
 static int overlap_min() {
-    static const int v = getenv("QE_OVERLAP_MIN") ? atoi(getenv("QE_OVERLAP_MIN")) : kOverlapMin;
+    static const int v = env_int("QE_OVERLAP_MIN", kOverlapMin);
     return v;
+}
+
+// ---------------------------------------------------------------- activation steering (QE_STEER)
+void Worker::set_steer(int nv, const int* flo, const int* fhi, const float* w) {
+    CUDA_CHECK(cudaSetDevice(device));
+    CHECK(!steer_w_, "steering vectors set twice");
+    CHECK(nv >= 1, "no steering vectors");
+    const int ns = std::max(1, (int)slots_.size()), L = c_.layers, H = c_.hidden;
+    CHECK(ns <= 256, "steering: %d slots (row map holds 8 bits)", ns);
+    steer_nv_ = nv;
+    for (int v = 0; v < nv; v++) {
+        CHECK(flo[v] >= 0 && fhi[v] < L && flo[v] <= fhi[v], "steering vector %d: layers %d..%d", v, flo[v], fhi[v]);
+        steer_lo_ = std::min(steer_lo_, flo[v]);
+        steer_hi_ = std::max(steer_hi_, fhi[v]);
+    }
+    steer_lo_v_.assign(flo, flo + nv);
+    steer_hi_v_.assign(fhi, fhi + nv);
+    const size_t wn = (size_t)nv * 2 * L * H;
+    steer_w_ = (float*)dalloc(wn * 4, false);
+    CUDA_CHECK(cudaMemcpy(steer_w_, w, wn * 4, cudaMemcpyHostToDevice));
+    steer_sl_d_ = (int*)dalloc((size_t)ns * 16, false);
+    steer_sc_d_ = (float*)dalloc((size_t)ns * 4, false);
+    steer_sl_h_.assign((size_t)ns * 4, 0);
+    for (int s = 0; s < ns; s++) steer_sl_h_[(size_t)s * 4] = -1, steer_sl_h_[(size_t)s * 4 + 3] = -1;
+    steer_sc_h_.assign(ns, 0.f);
+    CUDA_CHECK(cudaMemcpy(steer_sl_d_, steer_sl_h_.data(), (size_t)ns * 16, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(steer_sc_d_, steer_sc_h_.data(), (size_t)ns * 4, cudaMemcpyHostToDevice));
+}
+
+void Worker::set_steer_slot(int s, int vec, int mode, int lo, int hi, float scale) {
+    if (!steer_w_) return;
+    CHECK(vec >= -1 && vec < steer_nv_, "steering vector %d of %d", vec, steer_nv_);
+    if (vec >= 0)
+        CHECK((mode == 0 || mode == 1) && lo >= steer_lo_v_[vec] && hi <= steer_hi_v_[vec] && lo <= hi,
+              "steering vector %d: mode %d layers %d..%d (vector layers %d..%d)", vec, mode, lo, hi, steer_lo_v_[vec],
+              steer_hi_v_[vec]);
+    int q[4] = {vec, vec >= 0 ? mode : 0, vec >= 0 ? lo : 0, vec >= 0 ? hi : -1};
+    const float sc = vec >= 0 ? scale : 0.f;
+    int* h = &steer_sl_h_.at((size_t)s * 4);
+    if (std::equal(q, q + 4, h) && steer_sc_h_.at(s) == sc) return;
+    std::copy(q, q + 4, h);
+    steer_sc_h_[s] = sc;
+    CUDA_CHECK(cudaSetDevice(device));
+    steer_set_slot(steer_sl_d_ + (size_t)s * 4, steer_sc_d_ + s, q[0], q[1], q[2], q[3], sc, stream);
+}
+
+SteerArg Worker::steer_arg(int li, int slot) const {
+    SteerArg a;
+    if (!steer_w_ || li < steer_lo_ || li > steer_hi_) return a;
+    a.w = steer_w_;
+    a.sl = steer_sl_d_;
+    a.sc = steer_sc_d_;
+    a.li = li;
+    a.layers = c_.layers;
+    a.slot = std::max(0, slot);
+    return a;
+}
+
+void Worker::cap_begin(int r0) {
+    CUDA_CHECK(cudaSetDevice(device));
+    const size_t n = (size_t)c_.layers * c_.hidden;
+    if (!cap_buf_) cap_buf_ = (float*)dalloc(n * 4, false);
+    CUDA_CHECK(cudaMemsetAsync(cap_buf_, 0, n * 4, stream));
+    cap_ = cap_buf_;
+    cap_r0_ = r0;
+}
+
+void Worker::cap_end(float* host) {
+    CUDA_CHECK(cudaSetDevice(device));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (host && cap_buf_)
+        CUDA_CHECK(cudaMemcpy(host, cap_buf_, (size_t)c_.layers * c_.hidden * 4, cudaMemcpyDeviceToHost));
+    cap_ = nullptr;
+}
+
+void Worker::capture_rows(int li, int m) {
+    const int skip = std::max(0, std::min(m, cap_r0_ - std::max(0, pf_p0_)));
+    steer_capture(resid_, m, skip, c_.hidden, cap_ + (size_t)li * c_.hidden, stream);
 }
 
 void Worker::set_rope_delta(int delta) {
@@ -2519,13 +2644,14 @@ void Worker::prefill_chunk(const int* ids, int i0, int m, int n, int k, const in
         std::copy(rope3 + 3 * (size_t)i0, rope3 + 3 * (size_t)(i0 + m), r3.begin() + 2);
         CUDA_CHECK(cudaMemcpyAsync(rope3_, r3.data(), r3.size() * 4, cudaMemcpyHostToDevice, stream));
     }
-    static const bool overlap = !getenv("QE_PREFILL_OVERLAP") || atoi(getenv("QE_PREFILL_OVERLAP"));
+    static const bool overlap = env_int("QE_PREFILL_OVERLAP", 1);
     // a short pass without a cached graph, first use since the slot's graphs were dropped (the
     // prompt-end token of a long prompt: the graphs go whenever the slot's region moves, so nearly
     // every new prompt captured and instantiated a whole-model graph for a single launch): launch
     // it directly; a repeated key is captured as before (QE_PF_EAGER=0: always a graph)
     const auto gkey = std::make_tuple(m, last, mode(), cur_slot_);
-    if (m <= kMaxGemvTokens && env_int("QE_PF_EAGER", 1) && !debug_hidden && !graphs_.m.count(gkey) &&
+    if (cap_) forward(m, last);  // activation capture: eager, every layer output seen (capture_rows)
+    else if (m <= kMaxGemvTokens && env_int("QE_PF_EAGER", 1) && !debug_hidden && !graphs_.m.count(gkey) &&
         eager_seen_.insert(gkey).second)
         forward(m, last);
     else if (m <= kMaxGemvTokens) run(m, last);
@@ -2575,7 +2701,7 @@ void Worker::lk_init(int cap, int mmin, int lmax) {
     CUDA_CHECK(cudaMemset(lk_dev_.lk, 0, 32 * 4));
     CUDA_CHECK(cudaStreamCreateWithFlags(&lk_cst_, cudaStreamNonBlocking));
     // batched steps: a history per slot (QE_LKB=0: off)
-    if (!getenv("QE_LKB") || atoi(getenv("QE_LKB"))) {
+    if (env_int("QE_LKB", 1)) {
         lkb_cap_ = cap;
         for (auto& sl : slots_) lkb_alloc(sl);
     }
