@@ -42,8 +42,8 @@ in our quick tests.
   `CUDA_VISIBLE_DEVICES`), or `QE_GPUS` in Docker. By default every visible GPU is used; counts other than 2 or 3
   start with a warning.
 - **sm_86 only**: `CMakeLists.txt` builds for `CMAKE_CUDA_ARCHITECTURES 86`. Other GPU models are untested.
-- One model only: Qwen3.8-27B INT4 (RedHatAI compressed-tensors W4A16 layout). Other checkpoints or
-  quantizations are not supported.
+- The 27B engine supports only Qwen3.8-27B INT4 (RedHatAI compressed-tensors W4A16). Flash-Next
+  support is separate; see [Qwen3.8-Flash-Next](#qwen38-flash-next) for its INT4 and QFN INT8 checkpoints.
 - Linux only (developed on Fedora 44, kernel 7.2). **Windows is untested**, including Docker Desktop / WSL2:
   there is no GPU P2P under WSL2 (the engine would fall back to the slower host-memory path) and pinned host
   memory, which the KV archive relies on, is limited there.
