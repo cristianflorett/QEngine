@@ -334,6 +334,8 @@ later, the archive gives it back (free pinned memory first, then archived conver
 the kernel's OOM killer ending the server. Pinning at startup that finds no host memory (for example right after a
 crash, while the old process is still being written out) is retried for up to a minute, and the log names the
 processes holding the most memory.
+Pool growth registers slabs only between Flash engine jobs: the coordinator synchronizes all participating GPUs
+first. Registration can pause job dispatch for the duration of the CUDA driver call.
 
 Settings most setups change (environment variables; an empty value, e.g. a Docker Compose pass-through
 `QE_X: "${QE_X:-}"`, counts as unset and uses the default):
