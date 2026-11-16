@@ -685,8 +685,9 @@ static void real_samples(const std::string& model) {
     }
     std::sort(files.begin(),files.end());
     if (files.empty()) throw std::runtime_error(model+": no body safetensors files");
-    // validate_file lands with the pr1 checkpoint.h; compile-gated so the target builds on the pr2 layer too
-    for (const auto& f : files) { if constexpr (requires { checkpoint_detail::validate_file(f); }) checkpoint_detail::validate_file(f); tensors.open(f); }
+    // (no checkpoint_detail::validate_file on this layer: it lands with the pr1 checkpoint.h; SafeTensors::open
+    // parses every header here, validate_int8_tensor below checks the shapes)
+    for (const auto& f : files) tensors.open(f);
     const std::string prefix="model.language_model.layers.0.mlp.experts.";
     const auto& gq=tensors.get(prefix+"gate_up_proj.weight_packed");
     const auto& gs=tensors.get(prefix+"gate_up_proj.weight_scale");
