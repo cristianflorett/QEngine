@@ -159,6 +159,26 @@ static void rows_gemv_w8_case(int n, int k, int m) {
     }
     compare(actual,expected,1e-4);
 }
+// F04 all-ones row-sum check: int8 weights 1, scales 1.0, x 1.0 -> every output is exactly k. A warp double-counting
+// a straddling group (or reading past the weight tile) drifts the sum past k; cheaper to read than the CPU reference.
+static void rows_gemv_ones_case(int n, int k, int m) {
+    require(n % 16 == 0 && k % 128 == 0 && m > 0, "rows_gemv_ones extents");
+    std::vector<uint8_t> source(size_t(n)*k, 129);  // dequantized int8 +1
+    std::vector<bf16> scales(size_t(n)*(k/128), __float2bfloat16(1.f));
+    const int ldx=k+16, ldy=n+16;
+    std::vector<bf16> x(size_t(m)*ldx, __float2bfloat16(1.f));
+    Device<uint8_t> src(source.size()), dst(source.size()); Device<bf16> ss(scales.size()), ds(scales.size());
+    Device<bf16> dx(x.size()); Device<float> dy(size_t(m)*ldy);
+    CUDA_CHECK(cudaMemcpy(src.p,source.data(),source.size(),cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(ss.p,scales.data(),scales.size()*2,cudaMemcpyHostToDevice));
+    repack_w8(reinterpret_cast<int32_t*>(src.p),ss.p,n,k,reinterpret_cast<uint4*>(dst.p),ds.p,0);
+    CUDA_CHECK(cudaMemcpy(dx.p,x.data(),x.size()*2,cudaMemcpyHostToDevice));
+    k_rows_gemv<true><<<dim3(n/16,(m+31)/32),128>>>(reinterpret_cast<uint4*>(dst.p),ds.p,k,dx.p,ldx,dy.p,ldy,m);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<float> y(size_t(m)*ldy);
+    CUDA_CHECK(cudaMemcpy(y.data(),dy.p,y.size()*4,cudaMemcpyDeviceToHost));
+    for(int t=0;t<m;++t) for(int r=0;r<n;++r) require(y[size_t(t)*ldy+r]==float(k),"rows_gemv all-ones row sum");
+}
 static int host_xh_pos(int column) {
     const int chunk=column/64, c=column%64;
     return chunk*64+(c&1)+((c/8)%2)*2+((c/16)%2)*4+(c/32)*8+((c/2)%4)*16;
@@ -904,6 +924,7 @@ int main() {
         packing_case(16,1152); packing_case(16,1280);  // (F03: K / 16 = 72 / 80, the group-mixing launch sizes)
         packing_case(16,896); packing_case(16,1920);  // (F03: K % 512 == 384, the split-warp segment-mask case)
         rows_gemv_w8_case(32,1152,40); rows_gemv_w8_case(32,1280,40); rows_gemv_w8_case(16,1280,33);  // (F04)
+        rows_gemv_ones_case(32,1152,40); rows_gemv_ones_case(32,1280,40);  // (F04: all-ones row-sum check)
         cold_group_copy_case();
         for(int one_warp : {0,1}) {
             CUDA_CHECK(cudaMemcpyToSymbol(g_moe_dn_1w,&one_warp,sizeof(one_warp)));
