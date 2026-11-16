@@ -99,10 +99,10 @@ static void packing_case(int n, int k, std::vector<uint8_t> source={},std::vecto
             actual.push_back(y[size_t(t)*ldy+r]); expected.push_back(float(v));
         }
         compare(actual,expected,1e-4);
-        // Production R8 quantizer launches whole warps; small tiles above still exercise lossless repack/GEMV.
-        if (k % 512 != 0) continue;
+        // Production R8 quantizer: launch with rq_threads (16-lane group-aligned, F03); the CPU reference recomputes
+        // every 128-k group's scale and quantization from the unquantized x (no K % 512 restriction).
         Device<int8_t> xq(size_t(m)*k); Device<float2> xs(size_t(m)*(k/128));
-        k_x_to_r8<<<m,k/16>>>(dx.p,ldx,k,xq.p,xs.p);
+        k_x_to_r8<<<m,rq_threads(k)>>>(dx.p,ldx,k,xq.p,xs.p);
         CUDA_CHECK(cudaFuncSetAttribute(k_rows_q,cudaFuncAttributeMaxDynamicSharedMemorySize,RQ_SMEM));
         k_rows_q<<<dim3((m+RQ_TB-1)/RQ_TB,(n+RQ_NB-1)/RQ_NB),256,RQ_SMEM>>>(
             w.q,w.s,k,n,xq.p,xs.p,dy.p,ldy,m);
@@ -705,6 +705,7 @@ int main() {
         gemv_workspace_init();
         prefill_borrow_tails_case();
         packing_case(16,128); packing_case(32,256); packing_case(48,640); packing_case(32,2560);
+        packing_case(16,1152); packing_case(16,1280);  // (F03: K / 16 = 72 / 80, the group-mixing launch sizes)
         cold_group_copy_case();
         for(int one_warp : {0,1}) {
             CUDA_CHECK(cudaMemcpyToSymbol(g_moe_dn_1w,&one_warp,sizeof(one_warp)));
