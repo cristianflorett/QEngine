@@ -2806,6 +2806,61 @@ static double wait_free_vram(const std::vector<int>& devs, double need, int* dmi
     }
     return fmin;
 }
+// sidecar loaders (F01): cold_experts.json and token_rank.bin feed the isc[e * NGRP + g] tables (Worker::set_cold
+// and load_deferred_groups) and the lm_head row gather of the balanced draft head (set_draft_vocab) — ids past the
+// end there are silent device-side OOB writes/reads, so every id is checked whole and in range here, at the single
+// parse point. Mirror copy in flash_main.cpp (no shared host header for that entry point on this layer).
+static std::vector<int> load_token_rank(const std::string& path, int cap) {
+    std::vector<int> ids;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return ids;
+    fseek(f, 0, SEEK_END);
+    const long long bytes = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (bytes < 4 || bytes % 4) { fclose(f); throw std::runtime_error(path + ": token_rank.bin: " + std::to_string(bytes) + " bytes, not whole int32 ids"); }
+    ids.resize(std::min<long long>(bytes / 4, cap));  // (shortcut: ids past the cap stay unread, as before; upgrade if a consumer needs the full ranking)
+    const size_t got = fread(ids.data(), 4, ids.size(), f);
+    fclose(f);
+    if (got != ids.size()) throw std::runtime_error(path + ": token_rank.bin: short read (" + std::to_string(got) + " of " + std::to_string(ids.size()) + " ids)");
+    for (int t : ids)
+        if (t < 0 || t >= VOCAB) throw std::runtime_error(path + ": token_rank.bin: token id " + std::to_string(t) + " outside [0, " + std::to_string(VOCAB) + ")");
+    return ids;
+}
+static std::vector<std::vector<int>> load_cold_experts(const std::string& path) {
+    std::vector<std::vector<int>> cold;
+    FILE* f = fopen(path.c_str(), "r");
+    if (!f) return cold;
+    std::string js;
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) js.append(buf, n);
+    fclose(f);
+    const Json j = Json::parse_strict(js);
+    if (j.type != Json::Obj || !j.has("layers") || j["layers"].type != Json::Arr)
+        throw std::runtime_error(path + ": cold_experts.json: expected an object with a 'layers' array");
+    const std::vector<Json>& layers = j["layers"].arr;
+    if ((int)layers.size() != LAYERS)
+        throw std::runtime_error(path + ": cold_experts.json: " + std::to_string(layers.size()) + " layers, expected " + std::to_string(LAYERS));
+    for (size_t li = 0; li < layers.size(); li++) {
+        if (layers[li].type != Json::Arr)
+            throw std::runtime_error(path + ": cold_experts.json: layer " + std::to_string(li) + " is not an array");
+        std::vector<int> v;
+        std::vector<char> seen(NE, 0);
+        for (const Json& x : layers[li].arr) {
+            if (x.type != Json::Num || !std::isfinite(x.num) || x.num != std::floor(x.num))
+                throw std::runtime_error(path + ": cold_experts.json: layer " + std::to_string(li) + ": expert id is not a whole number");
+            if (x.num < 0 || x.num >= NE)
+                throw std::runtime_error(path + ": cold_experts.json: layer " + std::to_string(li) + ": expert id " + std::to_string(x.num) + " outside [0, " + std::to_string(NE) + ")");
+            const int e = (int)x.num;
+            if (seen[e])
+                throw std::runtime_error(path + ": cold_experts.json: layer " + std::to_string(li) + ": duplicate expert id " + std::to_string(e));
+            seen[e] = 1;
+            v.push_back(e);
+        }
+        cold.push_back(std::move(v));
+    }
+    return cold;
+}
 void* qe_create(const char* model_dir, const char* devices, int max_t, const char* split_s) {
     (void)kv4_mode();  // the KV format (FLASH_KV_BITS) before any plan sizes the pool
     flash_pp::Par par = flash_pp::Par::AUTO;
@@ -3348,25 +3403,16 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     }
     if (e->ng <= kMaxTp && par != flash_pp::Par::PP) e->plans = make_plan(e->ng, wts);
     std::vector<int> draft_ids;
-    if (FILE* f = fopen((model + "/token_rank.bin").c_str(), "rb")) {
-        draft_ids.resize(65536);
-        draft_ids.resize(fread(draft_ids.data(), 4, 65536, f));
-        fclose(f);
-    }
     std::vector<std::vector<int>> cold;
     const std::string cf = env_str("FLASH_COLD") ? env_str("FLASH_COLD") : model + "/cold_experts.json";
-    if (FILE* f = fopen(cf.c_str(), "r")) {
-        std::string js;
-        char buf[65536];
-        size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) js.append(buf, n);
-        fclose(f);
-        Json j = Json::parse(js);
-        for (auto& l : j["layers"].arr) {
-            std::vector<int> v;
-            for (auto& x : l.arr) v.push_back((int)x.i());
-            cold.push_back(v);
-        }
+    try {  // (F01: the sidecars are model-directory input: a bad one refuses the load cleanly, never a throw across the C boundary)
+        draft_ids = load_token_rank(model + "/token_rank.bin", 65536);
+        cold = load_cold_experts(cf);
+    } catch (const std::exception& ex) {
+        fprintf(stderr, "qflash: %s\n", ex.what());
+        ng_th.get();  // (the n-gram table preparation runs since above; same unwinding as the OOM path)
+        delete e;
+        return nullptr;
     }
     std::vector<float> prior;  // expert-cache seed: per-token routing probabilities [48][512] (tools/flash_expert_prior.py)
     {

@@ -1,6 +1,7 @@
 #include "flash/flash_kernels.cuh"
 #include "flash/flash_pfq.cuh"
 #include "flash/checkpoint.h"
+#include "json.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -708,6 +709,147 @@ static void real_samples(const std::string& model) {
         packing_case(16,GRP,std::move(down_codes),std::move(down_scales));
     }
 }
+// F01 sidecar validation (no device work). The GPU unit target links neither flash_capi.cpp nor flash_main.cpp, so
+// the parse-time checkers are mirrored here: keep in lockstep with load_cold_experts / load_token_rank in both
+// (file-local statics on this layer; the two shipping copies are identical to each other).
+static std::string cold_json_text(const std::vector<std::vector<std::string>>& layers) {
+    std::string js = "{\"layers\": [";
+    for (size_t li = 0; li < layers.size(); ++li) {
+        js += li ? ", [" : "[";
+        for (size_t i = 0; i < layers[li].size(); ++i) { if (i) js += ","; js += layers[li][i]; }
+        js += "]";
+    }
+    return js + "]}";
+}
+static std::vector<std::vector<int>> t_load_cold_experts(const std::string& path) {
+    std::vector<std::vector<int>> cold;
+    FILE* f = fopen(path.c_str(), "r");
+    if (!f) return cold;
+    std::string js;
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) js.append(buf, n);
+    fclose(f);
+    const Json j = Json::parse_strict(js);
+    if (j.type != Json::Obj || !j.has("layers") || j["layers"].type != Json::Arr)
+        throw std::runtime_error(path + ": cold_experts.json: expected an object with a 'layers' array");
+    const std::vector<Json>& layers = j["layers"].arr;
+    if ((int)layers.size() != LAYERS)
+        throw std::runtime_error(path + ": cold_experts.json: " + std::to_string(layers.size()) + " layers, expected " + std::to_string(LAYERS));
+    for (size_t li = 0; li < layers.size(); li++) {
+        if (layers[li].type != Json::Arr)
+            throw std::runtime_error(path + ": cold_experts.json: layer " + std::to_string(li) + " is not an array");
+        std::vector<int> v;
+        std::vector<char> seen(NE, 0);
+        for (const Json& x : layers[li].arr) {
+            if (x.type != Json::Num || !std::isfinite(x.num) || x.num != std::floor(x.num))
+                throw std::runtime_error(path + ": cold_experts.json: layer " + std::to_string(li) + ": expert id is not a whole number");
+            if (x.num < 0 || x.num >= NE)
+                throw std::runtime_error(path + ": cold_experts.json: layer " + std::to_string(li) + ": expert id " + std::to_string(x.num) + " outside [0, " + std::to_string(NE) + ")");
+            const int e = (int)x.num;
+            if (seen[e])
+                throw std::runtime_error(path + ": cold_experts.json: layer " + std::to_string(li) + ": duplicate expert id " + std::to_string(e));
+            seen[e] = 1;
+            v.push_back(e);
+        }
+        cold.push_back(std::move(v));
+    }
+    return cold;
+}
+static std::vector<int> t_load_token_rank(const std::string& path, int cap) {
+    std::vector<int> ids;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return ids;
+    fseek(f, 0, SEEK_END);
+    const long long bytes = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (bytes < 4 || bytes % 4) { fclose(f); throw std::runtime_error(path + ": token_rank.bin: " + std::to_string(bytes) + " bytes, not whole int32 ids"); }
+    ids.resize(std::min<long long>(bytes / 4, cap));
+    const size_t got = fread(ids.data(), 4, ids.size(), f);
+    fclose(f);
+    if (got != ids.size()) throw std::runtime_error(path + ": token_rank.bin: short read");
+    for (int t : ids)
+        if (t < 0 || t >= VOCAB) throw std::runtime_error(path + ": token_rank.bin: token id " + std::to_string(t) + " outside [0, " + std::to_string(VOCAB) + ")");
+    return ids;
+}
+static void sidecar_validation_case() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "flash_sidecar_unit";
+    fs::create_directories(dir);
+    auto write_text = [](const fs::path& p, const std::string& s) {
+        FILE* f = fopen(p.string().c_str(), "wb"); require(f, "fixture write");
+        fwrite(s.data(), 1, s.size(), f); fclose(f);
+    };
+    const auto check_cold = [&](const std::string& name, const std::string& text, bool want_ok, std::vector<std::vector<int>> want = {}) {
+        const fs::path p = dir / (name + ".json");
+        write_text(p, text);
+        try {
+            const std::vector<std::vector<int>> got = t_load_cold_experts(p.string());
+            require(want_ok, (name + ": rejected file accepted").c_str());
+            require(got == want, (name + ": accepted file altered").c_str());
+        } catch (const std::exception&) {
+            require(!want_ok, (name + ": valid file rejected").c_str());
+        }
+        fs::remove(p);
+    };
+    std::vector<std::vector<int>> ok_layers(LAYERS);
+    for (int li = 0; li < LAYERS; ++li) ok_layers[li] = {li, li + LAYERS, li + 2 * LAYERS};  // whole, < NE, distinct per layer
+    std::vector<std::vector<std::string>> ok_text(LAYERS);
+    for (int li = 0; li < LAYERS; ++li) ok_text[li] = {std::to_string(li), std::to_string(li + LAYERS), std::to_string(li + 2 * LAYERS)};
+    std::string ok_js = cold_json_text(ok_text);
+    auto with_layer = [&](size_t li, std::vector<std::string> ids) {
+        auto t = ok_text; t[li] = std::move(ids); return cold_json_text(t);
+    };
+    check_cold("valid", ok_js, true, ok_layers);
+    check_cold("neg_id", with_layer(3, {"-1", "500"}), false);
+    check_cold("oob_id", with_layer(0, {"513"}), false);
+    check_cold("boundary_512", with_layer(0, {"511", "512"}), false);  // (512 out of range; 511 is fine below)
+    check_cold("boundary_ok", with_layer(0, {"511", "0"}), true, [](){ auto w = ok_layers; w[0] = {511, 0}; return w; }());
+    check_cold("dup_id", with_layer(7, {"42", "42"}), false);
+    check_cold("float_id", with_layer(1, {"1.5", "2"}), false);
+    {
+        std::string s = "{\"layers\": [[\"7\"]";
+        for (int li = 1; li < LAYERS; ++li) s += ",[]";
+        check_cold("string_id", s + "]}", false);
+    }
+    {  // LAYERS-1 layer arrays
+        std::vector<std::vector<std::string>> t = ok_text; t.pop_back();
+        check_cold("short_layers", cold_json_text(t), false);
+    }
+    check_cold("trailing_garbage", ok_js + "}", false);
+    auto write_ids = [&](const std::string& name, const std::vector<int>& ids, size_t bytes) {
+        const fs::path p = dir / name;
+        FILE* f = fopen(p.string().c_str(), "wb"); require(f, "fixture write");
+        fwrite(ids.data(), 1, bytes ? bytes : ids.size() * 4, f); fclose(f);
+        return p;
+    };
+    auto check_rank = [&](const fs::path& p, bool want_ok, std::vector<int> want = {}) {
+        try {
+            const std::vector<int> got = t_load_token_rank(p.string(), 65536);
+            require(want_ok, (p.string() + ": rejected file accepted").c_str());
+            require(got == want, (p.string() + ": accepted file altered").c_str());
+        } catch (const std::exception&) {
+            require(!want_ok, (p.string() + ": valid file rejected").c_str());
+        }
+        fs::remove(p);
+    };
+    check_rank(write_ids("rank_ok", {0, 42, VOCAB - 1}, 0), true, {0, 42, VOCAB - 1});
+    check_rank(write_ids("rank_neg", {-1}, 0), false);
+    check_rank(write_ids("rank_oob", {VOCAB}, 0), false);
+    check_rank(write_ids("rank_short", {7, 8}, 6), false);  // (6 bytes: not whole int32 ids)
+    check_rank(write_ids("rank_empty", {}, 0), false);
+    {  // cap: the reader takes the first cap ids (truncation is the contract, not an error)
+        const fs::path p = write_ids("rank_cap", {9, 8, 7, 6, 5}, 0);
+        try { require(t_load_token_rank(p.string(), 3) == std::vector<int>({9, 8, 7}), "token_rank cap mismatch"); }
+        catch (const std::exception& e) { require(false, e.what()); }
+        fs::remove(p);
+    }
+    {  // missing files load empty (no sidecar is a valid state)
+        require(t_load_cold_experts((dir / "absent.json").string()).empty(), "missing cold_experts must load empty");
+        require(t_load_token_rank((dir / "absent.bin").string(), 65536).empty(), "missing token_rank must load empty");
+    }
+    fs::remove_all(dir);
+}
 static void prefill_borrow_tails_case() {  // Worker::prefill_borrow_tails with a base of 2560 rows (host only, no CUDA)
     struct Row { int n; WeightFormat format; bool staged, lent, want; };
     static const Row rows[]={
@@ -733,6 +875,7 @@ int main() {
         CUDA_CHECK(cudaSetDevice(0));
         gemv_workspace_init();
         prefill_borrow_tails_case();
+        sidecar_validation_case();  // (F01: host-only)
         packing_case(16,128); packing_case(32,256); packing_case(48,640); packing_case(32,2560);
         packing_case(16,1152); packing_case(16,1280);  // (F03: K / 16 = 72 / 80, the group-mixing launch sizes)
         rows_gemv_w8_case(32,1152,40); rows_gemv_w8_case(32,1280,40); rows_gemv_w8_case(16,1280,33);  // (F04)
