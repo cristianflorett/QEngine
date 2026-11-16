@@ -772,6 +772,27 @@ static std::vector<int> t_load_token_rank(const std::string& path, int cap) {
         if (t < 0 || t >= VOCAB) throw std::runtime_error(path + ": token_rank.bin: token id " + std::to_string(t) + " outside [0, " + std::to_string(VOCAB) + ")");
     return ids;
 }
+static void decode_job_bound_case() {  // (O01, host only) the alloc_state bound rule on card maps
+    auto bound = [](int maxlg, int m) { return maxlg * (m * TOPK + 1); };  // Worker: std::min(maxjob_, maxlg_ * (m * TOPK + 1))
+    auto maxlg_of = [](const std::vector<int>& gcard, int rank) {  // the alloc_state loop, verbatim shape
+        int maxlg = 0;
+        for (int e = 0; e <= NE; e++) {
+            int c = 0;
+            for (int g = 0; g < NGRP; g++) c += (size_t)(e * NGRP + g) < gcard.size() && gcard[size_t(e) * NGRP + g] == rank;
+            maxlg = std::max(maxlg, c);
+        }
+        return maxlg;
+    };
+    std::vector<int> tp5((NE + 1) * NGRP), single((NE + 1) * NGRP, 0);
+    for (size_t k = 0; k < tp5.size(); k++) tp5[k] = int(k % 5);  // equal TP5: group g of every expert on GPU g
+    for (int rank = 0; rank < 5; rank++) require(maxlg_of(tp5, rank) == 1, "equal TP5 keeps one local group per expert");
+    require(bound(1, 1) == TOPK + 1 && bound(1, 1) < NGRP * (TOPK + 1), "TP5 m=1 grid is TOPK+1 jobs, not 5x");
+    require(maxlg_of(single, 0) == NGRP, "single card keeps all groups");
+    require(bound(NGRP, 1) == NGRP * (TOPK + 1), "unknown-plan fallback keeps the old bound");
+    std::vector<int> tp2((NE + 1) * NGRP, 0);  // 5 groups over 2 cards: 3/2 split (the case the old decode bound assumed impossible)
+    for (size_t k = 0; k < tp2.size(); k++) tp2[k] = int((k % NGRP) / 3);
+    require(maxlg_of(tp2, 0) == 3 && maxlg_of(tp2, 1) == 2, "2-card maxlg is 3 and 2");
+}
 static void sidecar_validation_case() {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / "flash_sidecar_unit";
@@ -875,6 +896,7 @@ int main() {
         CUDA_CHECK(cudaSetDevice(0));
         gemv_workspace_init();
         prefill_borrow_tails_case();
+        decode_job_bound_case();  // (O01: host-only)
         sidecar_validation_case();  // (F01: host-only)
         packing_case(16,128); packing_case(32,256); packing_case(48,640); packing_case(32,2560);
         packing_case(16,1152); packing_case(16,1280);  // (F03: K / 16 = 72 / 80, the group-mixing launch sizes)
