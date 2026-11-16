@@ -2194,6 +2194,9 @@ void Worker::alloc_state() {
         maxlg_ = std::max(maxlg_, c);
     }
     if (!maxlg_) maxlg_ = NGRP;
+    if (env_int("FLASH_JOBCHK", 0))  // (O01 evidence: the decode job grid bound this card uses vs the old NGRP bound)
+        fprintf(stderr, "[flash] GPU%d: decode job bound: maxlg=%d (NGRP=%d) -> m=1 grid %d (was %d), plan max rank-local groups/expert %d\n",
+                dev_, maxlg_, NGRP, std::min(maxjob_, maxlg_ * (TOPK + 1)), std::min(maxjob_, NGRP * (TOPK + 1)), maxlg_);
     maxjob_pf_ = std::max(MAXJOB_PF, maxjob_ + maxlg_ * ((pfbn_ * (TOPK + 1) + PF_SHJ - 1) / PF_SHJ));
     jobs_ = (MoeJob*)dalloc((size_t)maxjob_ * sizeof(MoeJob));
     jw_ = (float*)dalloc((size_t)maxjob_ * MAXM * 4);
@@ -5073,8 +5076,11 @@ void Worker::moe(Layer& L, int m) {
         BITS_LAUNCH(k_route2, 1, NE, rlog_, m, L.gmap, L.groups, jobs_, jw_, njobs_, RS, L.stats, ctab(L), L.ndev, coldcnt_);
     }
     }
-    // grid over the worst-case job count of this card (blocks past *njobs exit)
-    const int maxj = std::min(maxjob_, NGRP * (m * TOPK + 1));  // blocks past *njobs exit
+    // grid over the worst-case job count of this card (blocks past *njobs exit). O01: at most maxlg_ of an expert's
+    // NGRP groups are local to this card, so the plan-derived bound is maxlg_ * (m * TOPK + 1) (equal TP5: 1 group
+    // per expert on every card, the NGRP bound left 4/5 of the blocks exiting empty per token); maxlg_ falls back to
+    // NGRP when the plan carries no card map (alloc_state), keeping the old bound for unknown-plan runs
+    const int maxj = std::min(maxjob_, maxlg_ * (m * TOPK + 1));  // blocks past *njobs exit
     static const bool jobchk_d = env_int("FLASH_JOBCHK", 0);
     if (jobchk_d) { if (!jobchk_) { CUDA_CHECK(cudaHostAlloc((void**)&jobchk_, 32, cudaHostAllocMapped)); memset(jobchk_, 0, 32); }
                     k_jobchk<<<1, 1, 0, st_>>>(njobs_, maxj, maxjob_, 2, m, jobchk_); }
