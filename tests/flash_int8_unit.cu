@@ -129,6 +129,35 @@ static void packing_case(int n, int k, std::vector<uint8_t> source={},std::vecto
         compare(actual,expected,1e-4);
     }
 }
+// k_rows_gemv W8M path (what gemv_w8_rows launches with FLASH_ROWS_GEMM=0, NT=4 NW=4): the warp split must be
+// group-aligned (F04). K=1152/1280 put the old even k-step split at 18/36/54 and 20/40/60 (mid-group); per-(row,group)
+// non-uniform scales make any cross-group mixing visible against the CPU reference.
+static void rows_gemv_w8_case(int n, int k, int m) {
+    require(n % 16 == 0 && k % 128 == 0 && m > 0, "rows_gemv_w8 extents");
+    std::vector<uint8_t> source(size_t(n)*k);
+    for(size_t i=0;i<source.size();++i) source[i]=uint8_t(int((i*29+(i/size_t(n))*7)%255)-127+128);
+    std::vector<bf16> scales(size_t(n)*(k/128));  // distinct per (row, group), exact in bf16
+    for(size_t i=0;i<scales.size();++i) scales[i]=__float2bfloat16(float(i%13+1)/128.f);
+    const int ldx=k+16, ldy=n+16;
+    std::vector<bf16> x(size_t(m)*ldx);
+    for(int t=0;t<m;++t) for(int c=0;c<k;++c) x[size_t(t)*ldx+c]=__float2bfloat16(float((t*11+c*3)%41-20)/32.f);
+    Device<uint8_t> src(source.size()), dst(source.size()); Device<bf16> ss(scales.size()), ds(scales.size());
+    Device<bf16> dx(x.size()); Device<float> dy(size_t(m)*ldy);
+    CUDA_CHECK(cudaMemcpy(src.p,source.data(),source.size(),cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(ss.p,scales.data(),scales.size()*2,cudaMemcpyHostToDevice));
+    repack_w8(reinterpret_cast<int32_t*>(src.p),ss.p,n,k,reinterpret_cast<uint4*>(dst.p),ds.p,0);
+    CUDA_CHECK(cudaMemcpy(dx.p,x.data(),x.size()*2,cudaMemcpyHostToDevice));
+    k_rows_gemv<true><<<dim3(n/16,(m+31)/32),128>>>(reinterpret_cast<uint4*>(dst.p),ds.p,k,dx.p,ldx,dy.p,ldy,m);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<float> y(size_t(m)*ldy), actual, expected;
+    CUDA_CHECK(cudaMemcpy(y.data(),dy.p,y.size()*4,cudaMemcpyDeviceToHost));
+    for(int t=0;t<m;++t) for(int r=0;r<n;++r) {
+        double v=0;
+        for(int c=0;c<k;++c) v+=float(int(source[size_t(r)*k+c])-128)*__bfloat162float(scales[size_t(r)*(k/128)+c/128])*__bfloat162float(x[size_t(t)*ldx+c]);
+        actual.push_back(y[size_t(t)*ldy+r]); expected.push_back(float(v));
+    }
+    compare(actual,expected,1e-4);
+}
 static int host_xh_pos(int column) {
     const int chunk=column/64, c=column%64;
     return chunk*64+(c&1)+((c/8)%2)*2+((c/16)%2)*4+(c/32)*8+((c/2)%4)*16;
@@ -706,6 +735,7 @@ int main() {
         prefill_borrow_tails_case();
         packing_case(16,128); packing_case(32,256); packing_case(48,640); packing_case(32,2560);
         packing_case(16,1152); packing_case(16,1280);  // (F03: K / 16 = 72 / 80, the group-mixing launch sizes)
+        rows_gemv_w8_case(32,1152,40); rows_gemv_w8_case(32,1280,40); rows_gemv_w8_case(16,1280,33);  // (F04)
         cold_group_copy_case();
         for(int one_warp : {0,1}) {
             CUDA_CHECK(cudaMemcpyToSymbol(g_moe_dn_1w,&one_warp,sizeof(one_warp)));
