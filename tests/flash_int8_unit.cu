@@ -685,7 +685,8 @@ static void real_samples(const std::string& model) {
     }
     std::sort(files.begin(),files.end());
     if (files.empty()) throw std::runtime_error(model+": no body safetensors files");
-    for (const auto& f : files) { checkpoint_detail::validate_file(f); tensors.open(f); }
+    // validate_file lands with the pr1 checkpoint.h; compile-gated so the target builds on the pr2 layer too
+    for (const auto& f : files) { if constexpr (requires { checkpoint_detail::validate_file(f); }) checkpoint_detail::validate_file(f); tensors.open(f); }
     const std::string prefix="model.language_model.layers.0.mlp.experts.";
     const auto& gq=tensors.get(prefix+"gate_up_proj.weight_packed");
     const auto& gs=tensors.get(prefix+"gate_up_proj.weight_scale");
@@ -825,7 +826,7 @@ static void sidecar_validation_case() {
     check_cold("neg_id", with_layer(3, {"-1", "500"}), false);
     check_cold("oob_id", with_layer(0, {"513"}), false);
     check_cold("boundary_512", with_layer(0, {"511", "512"}), false);  // (512 out of range; 511 is fine below)
-    check_cold("boundary_ok", with_layer(0, {"511", "0"}), true, [](){ auto w = ok_layers; w[0] = {511, 0}; return w; }());
+    check_cold("boundary_ok", with_layer(0, {"511", "0"}), true, [&](){ auto w = ok_layers; w[0] = {511, 0}; return w; }());
     check_cold("dup_id", with_layer(7, {"42", "42"}), false);
     check_cold("float_id", with_layer(1, {"1.5", "2"}), false);
     {
