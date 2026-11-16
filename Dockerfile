@@ -10,6 +10,9 @@
 
 ARG CUDA_VERSION=13.1.1
 ARG UBUNTU=ubuntu24.04
+# global scope (before the first FROM) so the flash-overlay FROM can resolve it: a later ARG between
+# stages belongs to the preceding stage and never reaches a FROM line (BuildKit: "base name blank")
+ARG BASE_RUNTIME
 
 # ---------------------------------------------------------------- build: libqengine.so
 FROM nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU} AS build
