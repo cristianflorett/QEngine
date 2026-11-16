@@ -497,10 +497,16 @@ __global__ void __launch_bounds__(128, MINB) k_moe_dn_q(const PfJob* __restrict_
 // quantized per (token, 128-k group) by k_x_to_r8 into the R8 layout: per 64-k chunk lane t owns 16 bytes, for the
 // two k32 blocks b the values at k = 32b + {2t, 2t+1, 2t+8, 2t+9, 16+2t, 17+2t, 24+2t, 25+2t} (the W8 word order).
 // Scales {sx, -M sx} per (token, 128-k group).
-// one row per block of exactly K / 16 threads (K % 128 == 0, K <= RQ_KMAX; launch with K / 16): the row is staged
-// in shared memory (coalesced 16-byte loads, two per thread: no partial warps in the shuffles), the 128-k group maxima
-// by 16-lane shuffles, then thread i writes lane (i & 3) of 64-k chunk i >> 2
+// one row per block (K % 128 == 0, K <= RQ_KMAX): the row is staged in shared memory (coalesced 16-byte loads, two per
+// thread), the 128-k group maxima by 16-lane shuffles, then thread i writes lane (i & 3) of 64-k chunk i >> 2.
+// Launch with rq_threads(K) = K / 16 rounded up to a multiple of 16: the loop stride is blockDim.x, so blockDim.x % 16
+// == 0 keeps thread i on lane (i & 15) of its 16-lane shuffle set for every piece p = i + n * blockDim.x (p % 16 ==
+// i % 16) and one shuffle then spans exactly the 16 pieces of one 128-k group. K / 16 alone (K = 1152: 72) walked the
+// second iteration's pieces 72..87 into the set writing sc[5] -> mixed group maxima (silent wrong scales). The padding
+// threads (K / 16 .. rq_threads - 1) load real pieces (np = K / 8 >= rq_threads for K % 128 == 0) or skip the loop
+// whole: every 16-lane set iterates in lockstep (np and blockDim.x are multiples of 16), so the shuffles stay exact.
 constexpr int RQ_KMAX = 4096;
+__host__ __device__ constexpr int rq_threads(int K) { return ((K >> 4) + 15) & ~15; }  // (F03: never K / 16 raw)
 __global__ void __launch_bounds__(RQ_KMAX / 16) k_x_to_r8(const bf16* __restrict__ x, int ldx, int K, int8_t* __restrict__ xq,
                                                         float2* __restrict__ xs) {
     __shared__ __align__(16) bf16 row[RQ_KMAX];
