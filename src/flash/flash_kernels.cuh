@@ -3862,7 +3862,12 @@ __global__ void __launch_bounds__(NW * 32) k_rows_gemv(const uint4* __restrict__
     const int r = blockIdx.x, t0 = blockIdx.y * 8 * NT, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t4 = lane & 3;
     const int nks = K >> 4;  // k-steps
-    const int kb = warp * nks / NW, ke = (warp + 1) * nks / NW;
+    // W8M consumes whole 128-k groups (8 k-steps, one scale per group): partition the groups, never the raw k-steps
+    // (F04: at K = 1152 / 1280 the even split lands at 18/36/54 and 20/40/60, mid-group -> a warp mixes two groups'
+    // k-steps under one scale, neighbours double-count the straddling group and the last warp reads past the weight
+    // tile). Floor-division over K / 128 groups keeps every warp's range group-aligned and disjoint; an empty range
+    // (K / 128 < NW) contributes zeros to the cross-warp reduction. W16 carries no per-group state: keep the split
+    const int kb = W8M ? (warp * (K >> 7) / NW) * 8 : warp * nks / NW, ke = W8M ? ((warp + 1) * (K >> 7) / NW) * 8 : (warp + 1) * nks / NW;
     const uint32_t* xr[NT];
 #pragma unroll
     for (int j = 0; j < NT; j++) {
