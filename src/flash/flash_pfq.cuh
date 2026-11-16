@@ -505,6 +505,9 @@ __global__ void __launch_bounds__(128, MINB) k_moe_dn_q(const PfJob* __restrict_
 // second iteration's pieces 72..87 into the set writing sc[5] -> mixed group maxima (silent wrong scales). The padding
 // threads (K / 16 .. rq_threads - 1) load real pieces (np = K / 8 >= rq_threads for K % 128 == 0) or skip the loop
 // whole: every 16-lane set iterates in lockstep (np and blockDim.x are multiples of 16), so the shuffles stay exact.
+// The shuffles carry the 16-lane SEGMENT mask, not 0xffffffff: at K % 512 == 384 (K = 896 / 1920) the loop's last
+// iteration covers only the low set of a warp (the cutoff np - n * blockDim.x is 16 mod 32), and a full-warp mask
+// would then shuffle against the skipped half's lanes (undefined on Volta+). A 16-lane set never splits mid-shuffle.
 constexpr int RQ_KMAX = 4096;
 __host__ __device__ constexpr int rq_threads(int K) { return ((K >> 4) + 15) & ~15; }  // (F03: never K / 16 raw)
 __global__ void __launch_bounds__(RQ_KMAX / 16) k_x_to_r8(const bf16* __restrict__ x, int ldx, int K, int8_t* __restrict__ xq,
@@ -512,6 +515,7 @@ __global__ void __launch_bounds__(RQ_KMAX / 16) k_x_to_r8(const bf16* __restrict
     __shared__ __align__(16) bf16 row[RQ_KMAX];
     __shared__ float sc[RQ_KMAX / 128];
     const int r = blockIdx.x, i = threadIdx.x, np = K >> 3;  // 8-value pieces
+    const unsigned segm = 0x0000FFFFu << (i & 16);  // (F03: this thread's 16-lane shuffle set; see the header note)
     const uint4* src = reinterpret_cast<const uint4*>(x + (size_t)r * ldx);
     for (int p = i; p < np; p += blockDim.x) {
         const uint4 u = src[p];
@@ -524,7 +528,7 @@ __global__ void __launch_bounds__(RQ_KMAX / 16) k_x_to_r8(const bf16* __restrict
             mx = fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y)));
         }
 #pragma unroll
-        for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(segm, mx, o));
         if ((p & 15) == 0) sc[p >> 4] = mx;
     }
     __syncthreads();

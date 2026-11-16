@@ -902,6 +902,7 @@ int main() {
         sidecar_validation_case();  // (F01: host-only)
         packing_case(16,128); packing_case(32,256); packing_case(48,640); packing_case(32,2560);
         packing_case(16,1152); packing_case(16,1280);  // (F03: K / 16 = 72 / 80, the group-mixing launch sizes)
+        packing_case(16,896); packing_case(16,1920);  // (F03: K % 512 == 384, the split-warp segment-mask case)
         rows_gemv_w8_case(32,1152,40); rows_gemv_w8_case(32,1280,40); rows_gemv_w8_case(16,1280,33);  // (F04)
         cold_group_copy_case();
         for(int one_warp : {0,1}) {
