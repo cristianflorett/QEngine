@@ -1,0 +1,25 @@
+Test project /work/build
+      Start  1: comm_rule_unit
+ 1/10 Test  #1: comm_rule_unit ...................   Passed    0.00 sec
+      Start  2: xchg_seq_unit
+ 2/10 Test  #2: xchg_seq_unit ....................   Passed    0.04 sec
+      Start  3: sample_rng_unit
+ 3/10 Test  #3: sample_rng_unit ..................   Passed    0.89 sec
+      Start  4: archive_order_unit
+ 4/10 Test  #4: archive_order_unit ...............   Passed    0.00 sec
+      Start  5: pool_order_unit
+ 5/10 Test  #5: pool_order_unit ..................   Passed    0.00 sec
+      Start  6: kv_disk_unit
+ 6/10 Test  #6: kv_disk_unit .....................   Passed    0.39 sec
+      Start  7: qfn_pp_plan_unit
+ 7/10 Test  #7: qfn_pp_plan_unit .................   Passed    0.00 sec
+      Start  8: load_drop_unit
+ 8/10 Test  #8: load_drop_unit ...................   Passed    0.04 sec
+      Start  9: flash_checkpoint_unit
+ 9/10 Test  #9: flash_checkpoint_unit ............   Passed    2.33 sec
+      Start 10: flash_checkpoint_alignment_gap
+10/10 Test #10: flash_checkpoint_alignment_gap ...   Passed    0.00 sec
+
+100% tests passed, 0 tests failed out of 10
+
+Total Test time (real) =   3.70 sec
