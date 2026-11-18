@@ -3358,9 +3358,7 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
         cold = sidecar::load_cold_experts(cf, LAYERS, NE);
     } catch (const std::exception& ex) {
         fprintf(stderr, "qflash: %s\n", ex.what());
-        ng_th.join();  // (the n-gram table pinning thread runs since above; on this base it is a std::thread, join it as the OOM path does)
-        delete e;
-        return nullptr;
+        return nullptr;  // (the start guard waits for the n-gram thread and releases the engine)
     }
     std::vector<float> prior;  // expert-cache seed: per-token routing probabilities [48][512] (tools/flash_expert_prior.py)
     {
@@ -3487,6 +3485,10 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
         std::vector<int> udev;
         std::vector<std::exception_ptr> errors(e->ng);  // (loader-thread failures surface here: nothing may throw across the C boundary)
         for (int r = 0; r < e->ng; r++) if (std::find(udev.begin(), udev.end(), e->devs[r]) == udev.end()) udev.push_back(e->devs[r]);
+        // a thread the system could not start throws here, before the start guard has anyone to join:
+        // the joinables already created would be destroyed (std::terminate) at the vector's unwind
+        struct LoaderJoiner { std::vector<std::thread>* th; bool ok = false;
+            ~LoaderJoiner() { if (ok) return; for (auto& t : *th) if (t.joinable()) t.join(); } } lj{&th};
         for (int d : udev)
             th.emplace_back([&, d] {
                 std::vector<int> mine;
@@ -3513,6 +3515,7 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
                 }
             });
         for (auto& t : th) t.join();
+        lj.ok = true;  // all loader threads are joined: the start guard stands down for them
         for (const auto& error : errors)
             if (error) {
                 try { std::rethrow_exception(error); }
