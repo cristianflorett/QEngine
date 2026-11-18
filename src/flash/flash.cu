@@ -1923,6 +1923,12 @@ void Worker::use(const Bufs& b) {
     brows_ = b.rows;
 }
 
+// KV layers on a card: 13 for a TP rank or mode A (their pool rows are everywhere); under FLASH_KV=ram in forced
+// mode B (FLASH_KV_PP): the stage's QSA layers + the MTP block on the last stage (stage_nq, pp_plan.h: 4|4|5 on
+// three stages). The host pool, the indexer keys' sizing and their logs use this instead of the hard 13.
+static double kv_nq_own(const Plan& p) {
+    return p.pp() ? (double)flash_pp::stage_nq(p.stage, p.nstage, p.l0, p.l1) : 13.0;
+}
 void Worker::alloc_state() {
     CUDA_CHECK(cudaSetDevice(dev_));
     // owned KV rows for max_ctx positions
@@ -1931,8 +1937,8 @@ void Worker::alloc_state() {
     // KV streaming (FLASH_KV_STREAM=1): the pool of FLASH_KV_STREAM_CTX positions (default 1M) lives in host memory,
     // VRAM keeps the indexer keys of the pool + a block cache of FLASH_KV_CACHE_BLOCKS blocks of 4 rows per layer
     kvs_ = kv_ram_mode();
-    // (the RAM pool's lazy pinning, block cache and expert-cache tails are sized per card for all 13 KV layers; a stage
-    // holds a few of them: not validated yet)
+    // (the RAM pool's block cache and expert-cache tails are sized per card for the stage's own KV layers under
+    // FLASH_KV_PP; the TP and mode A layouts size for all 13 as ever)
     CHECK(!(kvs_ && p_.pp() && !env_int("FLASH_KV_PP", 0)),
           "flash: FLASH_KV=ram is not supported with pipeline stages (FLASH_PAR=pp / pp_prefill) yet; use FLASH_KV=vram "
           "(FLASH_KV_PP=1 opts in, forced mode B only: auto / pp_prefill refuse it before the workers start)");
@@ -1945,11 +1951,13 @@ void Worker::alloc_state() {
         if (want < asked && p_.rank == 0)
             fprintf(stderr, "[flash] KV in RAM: %.2fM tokens asked, %.2fM tokens planned (host RAM plan: next to the experts and the "
                     "n-gram table within MemAvailable - margin)\n", asked / 1e6, want / 1e6);
-        const double per_tok = kv_ram_tok_bytes() * p_.own / p_.period;  // host bytes per position on a card
-        // shortcut: sizing assumes 13 KV layers/rank; upgrade when ctx >262144 or host pressure
+        // FLASH_KV=ram under a pipeline stage (FLASH_KV_PP, forced mode B): the pool of a rank holds the rows of its
+        // stage's KV layers only (stage_nq: 4|4|5 on three stages), so a 1M-token pool fits next to the n-gram
+        // table; the 13-layer layouts (TP, mode A) keep their sizing byte for byte.
+        const double per_tok = kv_nq_own(p_) * kv_layer_tok_bytes() * p_.own / p_.period;  // host bytes per position on a card
         // (less what the other load threads' pins in flight have not touched yet: MemAvailable does not lack it yet)
-        static const long long cap_tok = (long long)(0.75 * std::max(0.0, (double)qe_hostmem::headroom(true) -
-                                                                       (double)qe_hostmem::pin_untouched().load()) / p_.ngpu / per_tok);
+        const long long cap_tok = (long long)(0.75 * std::max(0.0, (double)qe_hostmem::headroom(true) -
+                                                              (double)qe_hostmem::pin_untouched().load()) / p_.ngpu / per_tok);
         long long pc = std::max<long long>(max_ctx_, std::min(want, cap_tok));
         // 16384 (was 8192): a lone 262K prompt on 2 GPUs 111-139 s -> 57 s (VRAM mode 58 s); entries beyond the active
         // contexts stay with the expert cache (set_kv_active), so the size costs VRAM only while long contexts run
@@ -1960,7 +1968,7 @@ void Worker::alloc_state() {
         if (p_.rank == 0)
             fprintf(stderr, "[flash] KV in RAM: %.2fM tokens = ~%.1f GB pinned (all conversations together), max %d per conversation; "
                     "VRAM: %.0f MB indexer keys + %.0f MB block cache per card\n",
-                    pc / 1e6, pc * kv_ram_tok_bytes() / 1e9, max_ctx_, pc * 13.0 * IDX_HD * 2 / IDX_R * p_.own / p_.period / 1e6,
+                    pc / 1e6, pc * kv_ram_tok_bytes() / 1e9, max_ctx_, pc * kv_nq_own(p_) * IDX_HD * 2 / IDX_R * p_.own / p_.period / 1e6,
                     kvs_P_ * IDX_R * kv_ram_tok_bytes() / 1e6);
         if (pc > 2000000000LL / p_.own * p_.period / 4) pc = 2000000000LL / p_.own * p_.period / 4;  // int rows / blocks
         rows_ = (int)((pc + p_.period - 1) / p_.period) * p_.own;
@@ -2552,7 +2560,7 @@ void Worker::alloc_state() {
         fprintf(stderr, "[flash] GPU%d KV in RAM: pool %d rows (%lld positions, %.2f GB host%s), block cache %d x 4 rows per layer (%.0f MB), indexer keys %.0f MB\n",
                 dev_, rows_, (long long)rows_ / p_.own * p_.period, (double)rows_ * kv_ram_tok_bytes() / 1e9,
                 kvh_lazy_ ? ", pinned as used" : ", pinned at start", kvs_P_,
-                kvs_P_ * IDX_R * kv_ram_tok_bytes() / 1e6, 13.0 * rows_ / IDX_R * IDX_HD * 2 / 1e6);
+                kvs_P_ * IDX_R * kv_ram_tok_bytes() / 1e6, kv_nq_own(p_) * rows_ / IDX_R * IDX_HD * 2 / 1e6);
     }
 }
 
