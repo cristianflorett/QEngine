@@ -3982,6 +3982,19 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     pf.t_begin = FE::now_ms();
     FE::Src s = e->best(ids, n, false);
     if (!e->budget && s.c && !s.live) s = FE::Src{};  // archive off: only a live sequence is reused
+    if (img_cnt && s.L > 0) {
+        // (QE_PPTP_IMG) resuming an image prompt from a cached prefix whose resume point is at or before the
+        // prompt's last image row embeds image rows from i0 > 0: a shape no RESUMED image start ever ran (a
+        // fresh start ran the identical (6259, 1933) micro-batch and survived; the fatal configuration is the
+        // intersection with the just-restored prefix — 2026-11-20 stage-0 async launch failure, mechanism
+        // unpinned; see flash_pp::pptp_img_reuse_refused). Prefill from 0 instead: the shape of every healthy
+        // image prompt.
+        int last_img = -1;
+        for (int i = n - 1; i >= 0; i--)
+            if (ids[i] >= kImgToken) { last_img = i; break; }
+        if (flash_pp::pptp_img_reuse_refused(img_cnt, e->ppb != nullptr, e->ppb ? e->ppb->nstage() : 0, e->ng, pptp_img, s.L, last_img))
+            s = FE::Src{};
+    }
     e->hold = s.c;
     int L = 0, y = -1;
     e->last_copied = 0;
