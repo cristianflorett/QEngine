@@ -145,12 +145,16 @@ target_include_directories(qe_w8q PRIVATE src)
 target_link_libraries(qe_w8q PRIVATE CUDA::cudart CUDA::cuda_driver)
 add_executable(flash_run src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
 target_include_directories(flash_run PRIVATE src)
+target_compile_definitions(flash_run PRIVATE QE_FLASH_WF=1)
 target_link_libraries(flash_run PRIVATE CUDA::cudart CUDA::cuda_driver)
 target_include_directories(flash_run PRIVATE ${CMAKE_BINARY_DIR}/gen)
 add_dependencies(flash_run qe_build_id)
 # C API of the Flash-Next engine for the server (server/qe_capi.h tier 0)
+# [int8] the WF (weight-format) dispatch of the MoE kernels is main's own; the Flash-Next build enables it for INT8
+# checkpoints (L.wf 1), the Qwen4 build gets it from QE_Q35
 add_library(qflash SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
 target_include_directories(qflash PRIVATE src)
+target_compile_definitions(qflash PRIVATE QE_FLASH_WF=1)
 target_link_libraries(qflash PRIVATE CUDA::cudart CUDA::cuda_driver)
 target_include_directories(qflash PRIVATE ${CMAKE_BINARY_DIR}/gen)
 add_dependencies(qflash qe_build_id)
@@ -180,16 +184,22 @@ enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
           env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit disk_tier_plan_unit disk_tier_ram_unit
           ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit flash_checkpoint_unit sidecar_unit
-          conformidade_guards_unit mtp_manifest_contract_unit)
+          conformidade_guards_unit mtp_manifest_contract_unit pp_int8_pricing_unit borrow_tails_unit qfn_int8_slot_down_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
-    if(t STREQUAL conformidade_guards_unit OR t STREQUAL mtp_manifest_contract_unit)  # the contract tests read the guarded sources (see their headers)
+    if(t STREQUAL qfn_int8_slot_down_unit)
+      target_compile_definitions(${t} PRIVATE QE_FLASH_WF=1)
+    endif()
+    if(t STREQUAL conformidade_guards_unit OR t STREQUAL mtp_manifest_contract_unit OR t STREQUAL pp_int8_pricing_unit OR t STREQUAL borrow_tails_unit)  # the contract tests read the guarded sources (see their headers)
       target_compile_definitions(${t} PRIVATE QE_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")
     endif()
     add_test(NAME ${t} COMMAND ${t})
     if(t STREQUAL load_drop_unit OR t STREQUAL w4_layout_unit OR t STREQUAL flash_checkpoint_unit)
       target_sources(${t} PRIVATE src/safetensors.cpp)
+    endif()
+    if(t STREQUAL qfn_int8_slot_down_unit)  # the source contract tests read the guarded sources at run time (see their headers)
+      target_compile_definitions(${t} PRIVATE QE_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")
     endif()
     # ([disk-tier-r45fix] review N7: the disk-tier units start std::threads too)
     # ([q4-two-small-r2fix] qfn_pp_plan_unit: the two-rank gate rows; [q4-two-small-r3] disk_tier_plan_unit: the ranks' meeting)
@@ -219,6 +229,18 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/d8_unit.cpp)
   target_link_libraries(d8_unit PRIVATE qengine CUDA::cudart CUDA::cuda_driver)
   add_test(NAME d8_unit COMMAND d8_unit)
   set_tests_properties(d8_unit PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# [qfn-int8-pp2tp3] the INT8 numerics unit (packing mapping after the host offset-binary flip, gemv_w8, the INT8 MoE
+# decode legs): needs a CUDA card at run time (exit 77 = skipped without one), compiled always. The Docker test stage
+# has no GPU: it builds this target but keeps it out of the ctest run (like vmm_range_unit/d8_unit), so the CPU gate
+# stays green and the run is reserved for the GPU window. Links qflash for the host wrappers (tile_w8, gemv_w8).
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_int8_unit.cu AND NOT WIN32)
+  add_executable(flash_int8_unit tests/flash_int8_unit.cu)
+  target_include_directories(flash_int8_unit PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  target_link_libraries(flash_int8_unit PRIVATE qflash CUDA::cudart CUDA::cuda_driver)
+  add_test(NAME flash_int8_unit COMMAND flash_int8_unit)
+  set_tests_properties(flash_int8_unit PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 endif()
 
 # GLM-5.3-Flash engine; only where src/glm is present
