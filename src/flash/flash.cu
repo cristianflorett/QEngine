@@ -581,8 +581,21 @@ void Worker::rows8(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m
     else if (ta == 3) k_rows_qt<3><<<grid, 256, rq_smem<3>(), st>>>(w.q, w.s, w.k, w.n, xq, xs, y, ldy, m);
     else k_rows_qt<2><<<grid, 256, rq_smem<2>(), st>>>(w.q, w.s, w.k, w.n, xq, xs, y, ldy, m);
 }
+static void prefill_launch_check(cudaError_t e, const char* expr, const char* file, int line, int ngpu) {
+    if (e == cudaSuccess) return;
+    fprintf(stderr, "[prefill-cuda] %s:%d ngpu=%d after %s: %s\n", file, line, ngpu, expr, cudaGetErrorString(e));
+    fflush(stderr);
+    abort();
+}
+#define PREFILL_LAUNCH_CHECK(expr, ngpu) prefill_launch_check(cudaGetLastError(), expr, __FILE__, __LINE__, ngpu)
+#define PREFILL_CUDA_CHECK(expr, ngpu) do { cudaError_t e_ = (expr); if (e_ != cudaSuccess) { \
+    fprintf(stderr, "[prefill-cuda] %s:%d ngpu=%d %s: %s\n", __FILE__, __LINE__, ngpu, #expr, cudaGetErrorString(e_)); \
+    fflush(stderr); abort(); } } while (0)
+
 static const bool g_kchk = env_int("FLASH_KCHK", 0);
 #define KCHK(name) do { if (g_kchk) { cudaError_t e_ = cudaDeviceSynchronize(); if (e_ != cudaSuccess) { fprintf(stderr, "kernel %s: %s\n", name, cudaGetErrorString(e_)); exit(1); } } } while (0)
+// (the prefill-path launch check, Worker scope: p_.ngpu is the ngpu argument the message prints)
+#define PCHK(expr) PREFILL_LAUNCH_CHECK(expr, p_.ngpu)
 
 // First observation on this host thread, not necessarily the source of an asynchronous error.
 static void pf_peek(int stage, int rank, int layer, const char* boundary) {
@@ -825,78 +838,14 @@ __global__ void k_nf_rows(const float* __restrict__ r, size_t n, unsigned* __res
 }
 // [i73-sm120] FLASH_NF_SITES=1: first non-finite (layer, site) of the forward (rec[0] = code + 1 via CAS, rec[1] hits)
 __global__ void k_nf_site(const void* __restrict__ p, size_t n, int kind, unsigned code, unsigned* __restrict__ rec) { QE_IDLE_PROBE_SITE;
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
         const float v = kind == 0 ? reinterpret_cast<const float*>(p)[i]
                       : kind == 1 ? __bfloat162float(reinterpret_cast<const bf16*>(p)[i])
                                   : __half2float(reinterpret_cast<const __half*>(p)[i]);
         if (!isfinite(v)) { atomicCAS(rec, 0u, code + 1u); atomicAdd(rec + 1, 1u); return; }
     }
 }
-std::vector<Plan> make_plan(int ngpu, const std::vector<double>& wts) {
-    // 1 rank: a pipeline stage (whole layers, make_stage_plans); TP: 2 to kMaxTp (4) ranks (the comm / exchange buffers
-    // hold 4 ranks, k_idx_select gathers kMaxTp ranks' keys)
-    if (ngpu < 1 || ngpu > kMaxTp || (int)wts.size() != ngpu)
-        throw std::runtime_error("flash: 1 (pipeline stage), 2 to 4 tensor-parallel ranks and as many expert-group weights expected");
-#ifdef QE_Q35
-    // [qwen4-35b] 16 q heads / 32 value heads: 2 or 4 ranks split evenly; 3 ranks unevenly ([q35-tp3]: q 5 / 5 / 6, value
-    // heads 10 / 11 / 11 with a key head shared at a boundary, the extra heads on the last ranks: qbeg / qown)
-    static_assert(NQ % 4 == 0 && LNV % 4 == 0 && LNV % LNK == 0, "head splits over 2 cards");
-#else
-    static_assert(NQ % 6 == 0 && LNV % 6 == 0 && LNV % LNK == 0, "head splits over 2 and 3 cards");
-#endif
-    static_assert(NQ % 4 == 0 && LNV % 4 == 0 && (LNV / 4) % (LNV / LNK) == 0, "head splits over 4 cards (whole key heads per card)");
-    // expert groups (e * NGRP + g, e = 0..NE with NE the shared expert; Flash-Next 5 groups / NE 512, QE_Q35 4 / 256)
-    // spread by a largest-deficit interleave in proportion to the weights: consecutive groups of one expert land on
-    // different cards (per-token balance)
-    const int ng = (NE + 1) * NGRP;
-    double tot = 0;
-    for (double w : wts) tot += w;
-    std::vector<int> card(ng), cnt(ngpu, 0);
-    for (int k = 0; k < ng; k++) {
-        int best = 0;
-        double bd = -1e30;
-        for (int c = 0; c < ngpu; c++) {
-            const double d = wts[c] / tot * (k + 1) - cnt[c];
-            if (d > bd + 1e-12) { bd = d; best = c; }
-        }
-        card[k] = best;
-        cnt[best]++;
-    }
-    std::vector<Plan> v(ngpu);
-    for (int r = 0; r < ngpu; r++) {
-        Plan& p = v[r];
-        p.rank = r;
-        p.ngpu = ngpu;
-        p.gcard = card;
-        // DeltaNet: LNV / ngpu value heads, the key heads they use (3 value heads per key head; 3 cards: shared
-        // key heads at the boundaries); QSA: NQ / ngpu q heads (gate / o_proj / combine)
-#ifdef QE_Q35
-        {
-            auto beg = [ngpu](int n, int r) { const int b = n / ngpu, x = n % ngpu; return r * b + (r > ngpu - x ? r - (ngpu - x) : 0); };
-            p.v0 = beg(LNV, r);
-            p.v1 = beg(LNV, r + 1);
-            p.k0 = p.v0 / (LNV / LNK);
-            p.k1 = (p.v1 - 1) / (LNV / LNK) + 1;
-            p.q0 = beg(NQ, r);
-            p.q1 = beg(NQ, r + 1);
-        }
-#else
-        p.v0 = r * (LNV / ngpu);
-        p.v1 = (r + 1) * (LNV / ngpu);
-        p.k0 = p.v0 / (LNV / LNK);
-        p.k1 = (p.v1 - 1) / (LNV / LNK) + 1;
-        p.q0 = r * (NQ / ngpu);
-        p.q1 = (r + 1) * (NQ / ngpu);
-#endif
-        const int g = VOCAB / 128, a = g * r / ngpu, b = g * (r + 1) / ngpu;
-        p.voc0 = a * 128;
-        p.voc1 = b * 128;
-        p.period = 512 * ngpu;
-        p.own0 = 512 * r;
-        p.own = 512;
-    }
-    return v;
-}
+// make_plan / plan_groups live in plan.cu (the same translation unit a CPU-only ctest target links)
 
 static void pp_link_emul(size_t bytes, cudaStream_t st);
 // FLASH_TEST_LINK_HOST=1 (test, with FLASH_TEST_LINK_GBPS): the host link is slowed too: the staging ring's expert copies
@@ -945,12 +894,6 @@ std::vector<Plan> make_stage_plans(const std::vector<int>& b, const std::vector<
 std::vector<double> default_group_weights(int ngpu) {
     if (ngpu == 3) return {176, 160, 176};
     return std::vector<double>(std::max(ngpu, 1), 1.0);
-}
-
-int plan_groups(const Plan& p) {
-    int n = 0;
-    for (int c : p.gcard) n += c == p.rank;
-    return n;
 }
 
 namespace {
@@ -1810,7 +1753,7 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                     int j = 0;
                     for (int g = 0; g < p_.ngpu; g++)
                         if (g != p_.rank)
-                            for (int h = g * QPC(p_); h < (g + 1) * QPC(p_); h++, j++)
+                            for (int h = q_begin(g, p_.ngpu); h < q_end(g, p_.ngpu); h++, j++)
                                 xs.push_back({qp.c_str(), h * 2 * HD, HD, 0, H, j * HD, 0});
                     L.qx = load_w8p(st, j * HD, H, xs, this, A, st_);
                     if (!qxb_) qxb_ = (float*)dalloc((size_t)PFM * L.qx.n * 4);
@@ -1830,7 +1773,7 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                     std::vector<RowSel> xr;
                     for (int g = 0; g < p_.ngpu; g++)
                         if (g != p_.rank)
-                            for (int h = g * QPC(p_); h < (g + 1) * QPC(p_); h++) xr.push_back({a + "q_proj", h * 2 * HD, h * 2 * HD + HD});
+                            for (int h = q_begin(g, p_.ngpu); h < q_end(g, p_.ngpu); h++) xr.push_back({a + "q_proj", h * 2 * HD, h * 2 * HD + HD});
                     L.qx4 = load_w4(st, xr, 0, -1, false, this, A, st_);
                     L.qx.n = L.qx4.n; L.qx.k = H;
                     if (!qxb_) qxb_ = (float*)dalloc((size_t)PFM * L.qx4.n * 4);
@@ -1844,7 +1787,7 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                 int j = 0;
                 for (int g = 0; g < p_.ngpu; g++)
                     if (g != p_.rank)
-                        for (int h = g * QPC(p_); h < (g + 1) * QPC(p_); h++, j++)
+                        for (int h = q_begin(g, p_.ngpu); h < q_end(g, p_.ngpu); h++, j++)
                             xb.push_back({q + (size_t)h * 2 * HD * H, H, HD, H, j * HD, 0});
                 L.qx = load_w8(j * HD, H, xb, this, A, st_);
                 if (!qxb_) qxb_ = (float*)dalloc((size_t)PFM * j * HD * 4);
@@ -3856,12 +3799,12 @@ void Worker::alloc_state() {
         CUDA_CHECK(cudaMemset(rowl1_, 0, (size_t)LAYERS * rowh_n_ * 8));
     }
     {  // sequence-parallel HC prefill: row all-gather protocol (2 channels) and the HC scratch of one chunk's own rows
-        agflags_ = (unsigned*)dalloc(4 * 4 * 4);  // [2 channels][4 senders] flags, then [2 channels][4 readers] acks (pull)
+        agflags_ = (unsigned*)dalloc(2 * 2 * kMaxTp * 4);  // [2 channels][kMaxTp senders] flags, then the same acks (pull)
         agseq_ = (unsigned*)dalloc(2 * 4);
-        agscnt_ = (unsigned*)dalloc(2 * 8 * 4);  // [2 channels][push blocks 4 | pull blocks 4]
-        CUDA_CHECK(cudaMemset(agflags_, 0, 4 * 4 * 4));
+        agscnt_ = (unsigned*)dalloc(2 * 2 * kMaxTp * 4);  // [2 channels][push blocks kMaxTp | pull blocks kMaxTp]
+        CUDA_CHECK(cudaMemset(agflags_, 0, 2 * 2 * kMaxTp * 4));
         CUDA_CHECK(cudaMemset(agseq_, 0, 2 * 4));
-        CUDA_CHECK(cudaMemset(agscnt_, 0, 2 * 8 * 4));
+        CUDA_CHECK(cudaMemset(agscnt_, 0, 2 * 2 * kMaxTp * 4));
         // own rows of one collective unit: <= AG_CAP (ARU_MAX / ngpu, 2 cards: 512)
         // [2 sets]: the comm stream's HC reads and the compute stream's (MTP block input) run concurrently
         sp_hu_ = (float*)dalloc((size_t)2 * AG_CAP * HC * HCD_ROWS * 4);
@@ -3958,9 +3901,9 @@ void Worker::alloc_state() {
     if (!comm_.p2p && p_.ngpu > 1 && p_.rank == 0)
         fprintf(stderr, "[flash] no peer access: attention exchanges through pinned host memory (slower than P2P)\n");
     xrecv_ = (float*)palloc((size_t)XSLOT * p_.ngpu * XROWS * xper(p_) * 4);
-    xscnt_ = (unsigned*)dalloc(4 * 4);
-    xqscnt_ = (unsigned*)dalloc(4 * 4);
-    xflags_ = (unsigned*)palloc(4 * 4);
+    xscnt_ = (unsigned*)dalloc(kMaxTp * 4);
+    xqscnt_ = (unsigned*)dalloc(kMaxTp * 4);
+    xflags_ = (unsigned*)palloc(kMaxTp * 4);
     xseq_ = (unsigned*)dalloc(4);
     xdone_ = (unsigned*)dalloc(4);
     xqrecv_ = (float*)palloc((size_t)XSLOT * p_.ngpu * XROWS * qper(p_) * 4);
@@ -3976,35 +3919,36 @@ void Worker::alloc_state() {
         xrecvd_ = (float*)dalloc((size_t)XSLOT * p_.ngpu * XROWS * xper(p_) * 4);
         xqrecvd_ = (float*)dalloc((size_t)XSLOT * p_.ngpu * XROWS * qper(p_) * 4);
         if (env_int("QE_HOST_DEVFLAG", 1)) {
-            xflagd_ = (unsigned*)dalloc(4 * 4);
-            xqflagd_ = (unsigned*)dalloc(4 * 4);
-            CUDA_CHECK(cudaMemset(xflagd_, 0, 4 * 4));
-            CUDA_CHECK(cudaMemset(xqflagd_, 0, 4 * 4));
-            xiflagd_ = (unsigned*)dalloc(4 * 4);
-            CUDA_CHECK(cudaMemset(xiflagd_, 0, 4 * 4));
-            xpcnt_ = (unsigned*)dalloc(12 * 4);
-            CUDA_CHECK(cudaMemset(xpcnt_, 0, 12 * 4));
+            xflagd_ = (unsigned*)dalloc(kMaxTp * sizeof(unsigned));
+            xqflagd_ = (unsigned*)dalloc(kMaxTp * sizeof(unsigned));
+            CUDA_CHECK(cudaMemset(xflagd_, 0, kMaxTp * sizeof(unsigned)));
+            CUDA_CHECK(cudaMemset(xqflagd_, 0, kMaxTp * sizeof(unsigned)));
+            xiflagd_ = (unsigned*)dalloc(kMaxTp * sizeof(unsigned));
+            CUDA_CHECK(cudaMemset(xiflagd_, 0, kMaxTp * sizeof(unsigned)));
+            xpcnt_ = (unsigned*)dalloc(3 * kMaxTp * 4);
+            CUDA_CHECK(cudaMemset(xpcnt_, 0, 3 * kMaxTp * 4));
         }
     }
-    xqflags_ = (unsigned*)palloc(4 * 4);
+    xqflags_ = (unsigned*)palloc(kMaxTp * 4);
     xqseq_ = (unsigned*)dalloc(4);
     xqdone_ = (unsigned*)dalloc(4);
     xirecv_ = (float*)palloc((size_t)XSLOT * p_.ngpu * XROWS * IDX_TOPB * 4);
-    xiflags_ = (unsigned*)palloc(4 * 4);
+    xiflags_ = (unsigned*)palloc(kMaxTp * 4);
     if (comm_.p2p && comm_.dhost && p_.ngpu > 1) {  // decode exchanges through host memory (QE_DECODE_COMM / calibration)
         // on this card's NUMA node (it polls them), host pointer = device pointer (checked in comm_host_alloc)
         auto halloc = [&](size_t bytes) -> void* { return comm_host_alloc(bytes, gpu_numa_node(dev_)); };
         xrecvH_ = (float*)halloc((size_t)XSLOT * p_.ngpu * XROWS * xper(p_) * 4);
         xqrecvH_ = (float*)halloc((size_t)XSLOT * p_.ngpu * XROWS * qper(p_) * 4);
         xirecvH_ = (float*)halloc((size_t)XSLOT * p_.ngpu * XROWS * IDX_TOPB * 4);
-        xflagsH_ = (unsigned*)halloc(4 * 4);
-        xqflagsH_ = (unsigned*)halloc(4 * 4);
-        xiflagsH_ = (unsigned*)halloc(4 * 4);
+        xflagsH_ = (unsigned*)halloc(kMaxTp * sizeof(unsigned));
+        xqflagsH_ = (unsigned*)halloc(kMaxTp * sizeof(unsigned));
+        xiflagsH_ = (unsigned*)halloc(kMaxTp * sizeof(unsigned));
         if (env_int("QE_HOST_XPULL", 1)) {  // their device pull slots (xpull, bpx03#21), outside allocs_: free_dhost frees them
             // (an allocation failure only costs speed: the consumers then read the host slots, as before)
             const size_t bx = (size_t)XSLOT * p_.ngpu * XROWS * xper(p_) * 4, bq = (size_t)XSLOT * p_.ngpu * XROWS * qper(p_) * 4;
             void* q[6] = {};
-            const size_t b[6] = {bx, bq, 16, 16, 16, 48};
+            const size_t b[6] = {bx, bq, kMaxTp * sizeof(unsigned), kMaxTp * sizeof(unsigned),
+                                 kMaxTp * sizeof(unsigned), 3 * kMaxTp * sizeof(unsigned)};
             bool ok = true;
             for (int i = 0; i < 6 && ok; i++)
                 if (cudaMalloc(&q[i], b[i]) != cudaSuccess) (void)cudaGetLastError(), q[i] = nullptr, ok = false;
@@ -4025,7 +3969,7 @@ void Worker::alloc_state() {
     }
     xiseq_ = (unsigned*)dalloc(4);
     xidone_ = (unsigned*)dalloc(4);
-    xiscnt_ = (unsigned*)dalloc(4 * 4);
+    xiscnt_ = (unsigned*)dalloc(kMaxTp * 4);
     alloc_staging();  // staged prefill transfers (FLASH_COMM ce / host)
     // block selection of a whole prefill chunk at once (XROWS rows: one indexer exchange per chunk, not per 32 rows)
     if (kvs_) psel_ = (int*)dalloc((size_t)MAXM * (srows_ / IDX_R) * 4);
@@ -7848,11 +7792,14 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
             if (qloc) {
                 const int nqx = (NQ - ql) * HD;
                 qsa_proj(L.qx, L.qx4, x_, nullptr, H, qxb_, nqx, m);
-                for (int g = 0, j = 0; g < p_.ngpu; g++)
-                    if (g != p_.rank)
-                        (kv4_ ? k_qsa_prep<true> : k_qsa_prep<false>)<<<dim3(QPC(p_), m), 256, 0, st_>>>(qxb_ + (size_t)(j++) * QPC(p_) * HD, nqx, L.q_norm, L.k_norm, curpos_,
-                                                                     qbuf_, L.kc, L.vc, L.ks, L.vs, p_, QPC(p_), g * QPC(p_),
-                                                                     nullptr, rbcur_, nullptr, kvmap(L), QllSend());
+                for (int g = 0, j = 0; g < p_.ngpu; g++) {
+                    if (g == p_.rank) continue;
+                    const int nh = q_count(g, p_.ngpu);
+                    (kv4_ ? k_qsa_prep<true> : k_qsa_prep<false>)<<<dim3(nh, m), 256, 0, st_>>>(qxb_ + (size_t)j * HD, nqx, L.q_norm, L.k_norm, curpos_,
+                                                             qbuf_, L.kc, L.vc, L.ks, L.vs, p_, nh, q_begin(g, p_.ngpu),
+                                                             nullptr, rbcur_, nullptr, kvmap(L), QllSend());
+                    j += nh;
+                }
                 k_qxlocal16<<<dim3(p_.ngpu - 1, std::min(16, (mr + 3) / 4)), 256, 0, st_>>>(qb, mr, xq, p_);
                 KCHK("q local");
             } else {
@@ -8226,7 +8173,7 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
             const bool cstg = xstage_ && xout_ && mr > 8;
             const Xchg xcs = cstg ? xchg_outbox(1, xc, cpar, xper(p_)) : xc;
             if (!pf_ && !cdh && !cstg && p_.ngpu > 1) comm_test_spin(st_);  // test (QE_DECODE_TEST_STORE_US)
-            xb_add(XB_PART, (size_t)mr * (x16o ? (size_t)QPC(p_) * XP16 * 4 : (size_t)xper(p_) * 4) * (p_.ngpu - 1));
+            xb_add(XB_PART, (size_t)mr * (x16o ? (size_t)q_capacity(p_.ngpu) * XP16 * sizeof(float) : (size_t)xper(p_) * sizeof(float)) * (p_.ngpu - 1));
             if (qsa_split_ && !dh && qsa_defers(m, sel_on_)) {  // pipelined: the combine + o_proj in qsa_back
                 // (qsa_defers(m) = x16o && (!cstg || xcs_) && mr == m: the pipelined loop asks it before the chunk)
                 // CE (FLASH_QSA_PIPE_CE): the outbox of this parity is free once its previous side copies finished; the
@@ -8237,7 +8184,7 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                     k_seq_word<<<1, 1, 0, st_>>>(xsw_ + 4 + cpar, xc.seq, qsa_ahead_);
                     CUDA_CHECK(cudaEventRecord(xcf_, st_));
                     CUDA_CHECK(cudaStreamWaitEvent(xcs_, xcf_, 0));
-                    xchg_send(1, xc, cpar, mr, (size_t)QPC(p_) * XP16 * 4, xper(p_), xcs_, xsw_ + 4 + cpar);
+                    xchg_send(1, xc, cpar, mr, (size_t)q_capacity(p_.ngpu) * XP16 * sizeof(float), xper(p_), xcs_, xsw_ + 4 + cpar);
                     CUDA_CHECK(cudaEventRecord(xce_[cpar], xcs_));
                     xce_rec_[cpar] = true;
                 }
@@ -8248,8 +8195,8 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
             } else if (x16o) {
                 CHECK(!psendf_, "fused partial send outside the tagged-word exchange");
                 if (p_.ngpu > 1) k_xsend16<<<dim3(p_.ngpu - 1, std::min(16, (mr + 3) / 4)), 256, 0, st_>>>(attn_x_, mr, xcs, p_);
-                if (cstg) { xchg_send(1, xc, cpar, mr, (size_t)QPC(p_) * XP16 * 4, xper(p_)); ce_prewait(xc); }
-                else xpull(xc, 1, mr, (size_t)QPC(p_) * XP16 * 4, xper(p_));
+                if (cstg) { xchg_send(1, xc, cpar, mr, (size_t)q_capacity(p_.ngpu) * XP16 * sizeof(float), xper(p_)); ce_prewait(xc); }
+                else xpull(xc, 1, mr, (size_t)q_capacity(p_.ngpu) * XP16 * sizeof(float), xper(p_));
                 k_qsa_comb16<<<dim3(ql, mr), HD, 0, st_>>>(attn_x_, mr, prow, ld, abr, ql * HD, xc, p_, nqp * HD, kv4_);
             } else if (xll_on() && comm_.p2p && mr <= 8 && !cstg && !cdh && p_.ngpu > 1) {  // [q35-xll] tags in the data words ([q4int2-review] P2P only: without it the tagged words hung, watchdog trap)
                 if (!psendf_) k_xsend_ll<<<dim3(p_.ngpu - 1, xs_blocks(mr)), 256, 0, st_>>>(attn_x_, mr, xc, p_);
@@ -8306,7 +8253,7 @@ void Worker::xpull(Xchg& x, int kind, int mr, size_t rowb, size_t per) {
     if (!f) return;
     const int bytes = kind == 2 ? 0 : (int)((size_t)mr * rowb);
     const int gy = std::max(1, std::min(8, bytes / 16384));
-    k_xpull<<<dim3(p_.ngpu - 1, gy), 256, 0, st_>>>(x.recv[p_.rank], d, x.flags[p_.rank], f, x.seq, (hv ? xpcntH_ : xpcnt_) + 4 * kind, p_.rank,
+    k_xpull<<<dim3(p_.ngpu - 1, gy), 256, 0, st_>>>(x.recv[p_.rank], d, x.flags[p_.rank], f, x.seq, (hv ? xpcntH_ : xpcnt_) + kMaxTp * kind, p_.rank,
                                                     p_.ngpu, (size_t)XROWS * per, bytes);
     KCHK("k_xpull");
     if (d) x.recv[p_.rank] = d;
@@ -9002,7 +8949,7 @@ void Worker::ple(Layer& L, int pos, int m, const bf16* rows) {
     flush_y(m);
     float* key = gates_;
     float* val = proj_;
-    if (L.ple_key8.q) {
+    if (ple_route(L.ple_key8, pf_) == PleRoute::W8) {  // [q35-nf4] [qfn-ple-w8] INT8 key / value, by the loaded weight
         if (pf_) {
             rows8(L.ple_key8, pler_, H, key, RW, m, st_);
             rows8(L.ple_val8, pler_, H, val, H, m, st_);
@@ -9712,11 +9659,14 @@ void Worker::mtp_core(int m, bool chain, const int* toks, int* out, const int* l
     curpos_ = mposd_;
     const float* hsrc = chain ? Rmin_ : Rsave_;
     k_mtp_prep<<<dim3(m, HC + 1), 256, 0, st_>>>(embed_, toks, hsrc, mtp_pre_e_, mtp_pre_h_, mtp_en_, mtp_hn_);
+    PCHK("k_mtp_prep(mtp_core)");
     KCHK("k_mtp_prep");
     gemv_w8_rows(mtp_fce_, mtp_en_, H, mtp_fe_, H, m, st_);
     for (int r0 = 0; r0 < m * HC; r0 += kMaxBatchRows)  // gemv_w8: <= 64 rows per call
         gemv_w8(mtp_fch_, mtp_hn_ + (size_t)r0 * H, H, mtp_fh_ + (size_t)r0 * H, H, std::min(kMaxBatchRows, m * HC - r0), st_);
+    PCHK("gemv_w8(mtp fce / fch)");
     k_mtp_comb<<<m, 512, 0, st_>>>(mtp_fe_, mtp_fh_, Rm_);
+    PCHK("k_mtp_comb(mtp_core)");
     KCHK("k_mtp_comb");
     if (nfs_d_) {  // [i73-sm120] FLASH_NF_SITES
         nfs_li_ = -1;
@@ -9728,31 +9678,43 @@ void Worker::mtp_core(int m, bool chain, const int* toks, int* out, const int* l
     R_ = Rm_;
     R2_ = Rm2_;
     hc_read(mtp_.hca, m, true);
+    PCHK("hc_read(mtp hca)");
     qsa(mtp_, -1, 0, m);
+    PCHK("qsa(mtp)");
     hc_write(m);
+    PCHK("hc_write(mtp mix)");
     hc_read(mtp_.hcm, m, true);
+    PCHK("hc_read(mtp hcm)");
     moe(mtp_, m);
+    PCHK("moe(mtp)");
     hc_write(m);
+    PCHK("hc_write(mtp moe)");
     flush_y(m);
+    PCHK("flush_y(mtp)");
     float* Rcur = R_;
     // the next chain step's hidden input: this draft's MTP residual row (pre) or the trunk row it read (main: draft 1
     // copies it, the chain steps keep it)
     if (!mtp_chain_main_) k_copy_row<<<RW / 512, 512, 0, st_>>>(Rmin_, Rcur, last_row, m - 1);
     else if (!chain) k_copy_row<<<RW / 512, 512, 0, st_>>>(Rmin_, hsrc, last_row, m - 1);
+    PCHK("k_copy_row(mtp_core)");
     KCHK("k_copy_row");
     if (pf_) {  // prefill: draft of the last row only
         R_ = Rcur + (size_t)(m - 1) * RW;
         hc_read(mtp_mixer_, 1, false);
+        PCHK("hc_read(mtp_mixer, 1)");
         R_ = Rt;
         R2_ = Rt2;
         head(1, out, true);
+        PCHK("head(mtp_core last row)");
         curpos_ = posd_;
         return;
     }
     hc_read(mtp_mixer_, m, false);
+    PCHK("hc_read(mtp_mixer, m)");
     R_ = Rt;
     R2_ = Rt2;
     head(m, out, true);
+    PCHK("head(mtp_core)");
     curpos_ = posd_;
 }
 
@@ -10024,10 +9986,10 @@ void Worker::alloc_staging() {
     }
     xout_ = (float*)dalloc((size_t)p_.ngpu * XROWS * xper(p_) * 4);
     xoutc_ = (float*)dalloc((size_t)2 * p_.ngpu * XROWS * xper(p_) * 4);  // [parity]: pipelined partials (CE side copies)
-    xdummy_ = (unsigned*)dalloc(4 * 4);
+    xdummy_ = (unsigned*)dalloc(kMaxTp * sizeof(unsigned));
     if (comm_.xfer == kXferCE) {  // the sequence-number words the copy engine copies into the peers' flags
         xouti_ = (float*)dalloc((size_t)p_.ngpu * XROWS * xper(p_) * 4);
-        agw_ = (unsigned*)dalloc(4 * 4);
+        agw_ = (unsigned*)dalloc(kMaxTp * sizeof(unsigned));
     }
     // the pipelined partials (CE, and host staging unless FLASH_QSA_PIPE_HOST=0): the side stream of their copies and
     // their precomputed flag values
@@ -10045,8 +10007,8 @@ void Worker::alloc_staging() {
         CUDA_CHECK(cudaHostGetDevicePointer((void**)&d, h, 0));
         return d;  // == h (UVA)
     };
-    hagf_ = mapped(2 * 2 * 4 * 4);
-    hxf_ = mapped(3 * 4 * 4);  // (3 kinds: the indexer exchange's words are hxf_ + 8)
+    hagf_ = mapped(2 * 2 * kMaxTp * 4);
+    hxf_ = mapped(3 * kMaxTp * 4);  // (3 kinds: the indexer exchange's words follow the others)
     if (comm_.xfer != kXferHost) return;
 #ifdef _WIN32
     // [win] FLASH_XZC bits 2 / 4: the row all-gather's / QSA exchanges' staging rows identity-mapped (cudaHostAlloc
@@ -10159,13 +10121,13 @@ void Worker::xchg_send(int e, Xchg& x, int par, int mr, size_t rowb, size_t per,
         if (g != R)
             CUDA_CHECK(cudaMemcpyAsync(hb + (size_t)g * XROWS * xper(p_), ob + (size_t)g * XROWS * xper(p_), bytes, cudaMemcpyDeviceToHost, st));
     FlagP fp;
-    for (int g = 0; g < 4; g++) fp.f[g] = hxf_p_[g] ? hxf_p_[g] + e * 4 : nullptr;
+    for (int g = 0; g < kMaxTp; g++) fp.f[g] = hxf_p_[g] ? hxf_p_[g] + e * kMaxTp : nullptr;
     // (flagw: the pipelined partials on the side stream; the counter may move meanwhile (the pending chunk's combine),
     // so the value was computed on the compute stream before the copies were forked)
     const unsigned* const sv = flagw ? flagw : x.seq;
     const int sa = flagw ? 0 : 1;
     k_xs_flag<<<1, 32, 0, st>>>(fp, sv, R, ng, sa);
-    k_xs_wait<<<1, 32, 0, st>>>(hxf_ + e * 4, sv, R, ng, sa);
+    k_xs_wait<<<1, 32, 0, st>>>(hxf_ + e * kMaxTp, sv, R, ng, sa);
     if (!comm_.p2p) {  // never host -> host: such copy nodes in the prefill graphs ended in launch failures (v5, 3 cards
                        // without P2P, 32K / 90K): the staged slots must be device memory
         cudaPointerAttributes pa{};
@@ -10221,16 +10183,16 @@ void Worker::hc_rows(const HcW& w, float* R, float* inj, bf16* x, __half* xh, in
 void Worker::row_ag(unsigned amask, int r0, int r1, cudaStream_t s, int ch, const int* rr, int rowb0) {
     RowAg a;
     for (int k = 0; k < 3; k++)
-        for (int g = 0; g < 4; g++) a.dst[k][g] = agdst_[k][g];
+        for (int g = 0; g < kMaxTp; g++) a.dst[k][g] = agdst_[k][g];
     a.rowb[0] = rowb0 ? rowb0 : H * 2;  // (rowb0: the x arrays as compact rows of that size, agq_on_)
     a.rowb[1] = H * 2;
     a.rowb[2] = RW * 4;
-    for (int g = 0; g < 4; g++) a.flags[g] = agpf_[g] ? agpf_[g] + ch * 4 : nullptr;
-    for (int g = 0; g < 4; g++) a.acks[g] = agpf_[g] ? agpf_[g] + 8 + ch * 4 : nullptr;
+    for (int g = 0; g < kMaxTp; g++) a.flags[g] = agpf_[g] ? agpf_[g] + ch * kMaxTp : nullptr;
+    for (int g = 0; g < kMaxTp; g++) a.acks[g] = agpf_[g] ? agpf_[g] + 2 * kMaxTp + ch * kMaxTp : nullptr;
     a.seq = agseq_ + ch;
-    a.scnt = agscnt_ + ch * 8;
+    a.scnt = agscnt_ + ch * 2 * kMaxTp;
     a.pm = 0;
-    for (int g = 0; g < 8; g++) a.rr[g] = rr ? rr[g] : 0;
+    for (int g = 0; g < 2 * kMaxTp; g++) a.rr[g] = rr && g < 2 * p_.ngpu ? rr[g] : 0;
     static const bool ce_env = env_int("FLASH_AG_CE", 0);  // 1: rows by the copy engine (26K 6.05 -> 6.13 s: slower)
     const bool ce = ce_env || comm_.xfer == kXferCE;
     if (comm_.xfer == kXferHost && hag_h_ && hagf_ && rr) {
@@ -10241,11 +10203,11 @@ void Worker::row_ag(unsigned amask, int r0, int r1, cudaStream_t s, int ch, cons
         for (int k = 0; k < 3; k++) koff[k] = o, o += (size_t)AG_CAP * a.rowb[k];
         RowAg ah = a;
         AckP ack;
-        for (int g = 0; g < 4; g++) {
-            ah.flags[g] = hagf_p_[g] ? hagf_p_[g] + ch * 8 : nullptr;
-            ack.w[g] = hagf_p_[g] ? hagf_p_[g] + ch * 8 + 4 : nullptr;
+        for (int g = 0; g < kMaxTp; g++) {
+            ah.flags[g] = hagf_p_[g] ? hagf_p_[g] + ch * 2 * kMaxTp : nullptr;
+            ack.w[g] = hagf_p_[g] ? hagf_p_[g] + ch * 2 * kMaxTp + kMaxTp : nullptr;
         }
-        k_rag_ackwait<<<1, 32, 0, s>>>(hagf_ + ch * 8 + 4, a.seq, p_.rank, p_.ngpu);
+        k_rag_ackwait<<<1, 32, 0, s>>>(hagf_ + ch * 2 * kMaxTp + kMaxTp, a.seq, p_.rank, p_.ngpu);
 #ifdef _WIN32
         // [win] FLASH_XZC bit 2: own rows into the host-mapped staging rows and the peers' rows out of theirs by SM
         // stores / loads (k_zc_copy), no copy-engine copies; same bytes, same flags and acks
@@ -10430,6 +10392,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
     // the step counter (parity of the pending-row buffers): the bound slot's, or every segment's in its storage
     if (pfm_) k_pf_bump<<<1, 32, 0, st_>>>(stepcs_, segslot_d_, pfm_nseg_);
     else k_step_bump<<<1, 1, 0, st_>>>(stepc_);
+    PCHK("k_pf_bump / k_step_bump");
     tp0("step bump");
     if (trc0) {
         int mn = 1 << 30, mx = -1;
@@ -10450,6 +10413,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
     bf16* const xb = x_;
     __half* const xhb = xh_;
     k_embed<<<n, 256, 0, st_>>>(embed_, toks_, Rb);
+    PCHK("k_embed<<<n,256>>>");
     KCHK("k_embed");
     tp0("k_embed");
     int ub[64], cb[64];
@@ -10501,6 +10465,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
         CUDA_CHECK(cudaStreamWaitEvent(cst_, after, 0));
         CHECK(allreduce_add_hc(Rb + (size_t)off * RW, injb + (size_t)off * HC, partb + (size_t)off * H, mc, H, comm_, p_.rank,
                                ctr_, cst_, ovb, sp), "prefill unit: all-reduce");
+        PCHK("allreduce_add_hc(unit)");
         const int o0 = rows_of(u, p_.rank), o1 = rows_of(u, p_.rank + 1);
         xb_add(xk, (size_t)(mc - (o1 - o0)) * H * 2);                                  // partial rows to their owners (bf16)
         if (!sp) xb_add(xk + 1, (size_t)(o1 - o0) * H * 2 * (p_.ngpu - 1));             // full mode: the owner's sums (bf16)
@@ -10512,6 +10477,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
         // (several prompts: every row with its slot's steering)
         if (!sp) steer(sli, mc, pfm_ ? rsl_d_ + off : nullptr, cst_, Rb + (size_t)off * RW, nullptr, nullptr);
         else if (sli >= 0) steer(sli, o1 - o0, pfm_ ? rsl_d_ + o0 : nullptr, cst_, Rb + (size_t)o0 * RW, nullptr, nullptr);
+        PCHK("steer(unit)");
         if (split) {
             CUDA_CHECK(cudaEventRecord(evs_, cst_));
             CUDA_CHECK(cudaStreamWaitEvent(cst2_, evs_, 0));
@@ -10520,33 +10486,45 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
             // MoE input (agq_on_): HC read, router (W8A8 row GEMM + top-10 from bf16(xh), as moe() does) and the
             // INT8 g64 quantization on the owner rows, compact rows (k_agq_pack) through the x arrays, unpacked into
             // XQ + scales in the XH rows and the batch routing rows (gsel_ / gw_ / gsh_ at absolute rows)
-            int rr[8];
+            int rr[2 * kMaxTp];
             for (int g = 0; g < p_.ngpu; g++) rr[2 * g] = rows_of(u, g), rr[2 * g + 1] = rows_of(u, g + 1);
             const int nr = o1 - o0;
             __half* const xho = xhb + (size_t)o0 * H;
             if (nr > 0) {
                 hc_rows(*next, Rb + (size_t)o0 * RW, injb + (size_t)o0 * HC, agq_x_, xho, nr, ps);
+                PCHK("hc_rows(agq owner)");
                 k_xh_to_x<<<64, 256, 0, ps>>>(xho, agq_x_, (size_t)nr * H / 2);
+                PREFILL_LAUNCH_CHECK("k_xh_to_x<<<64,256>>>", p_.ngpu);
                 k_x_to_r8<<<nr, H / 16, 0, ps>>>(agq_x_, H, H, agq_r8_, agq_r8s_);
+                PREFILL_LAUNCH_CHECK("k_x_to_r8<<<nr,H/16>>>", p_.ngpu);
                 k_rows_q<<<dim3((nr + RQ_TB - 1) / RQ_TB, (ml->router8.n + RQ_NB - 1) / RQ_NB), 256, RQ_SMEM, ps>>>(
                     ml->router8.q, ml->router8.s, H, ml->router8.n, agq_r8_, agq_r8s_, agq_rlog_, RROWS, nr);
+                PREFILL_LAUNCH_CHECK("k_rows_q<<<grid,256,RQ_SMEM>>>", p_.ngpu);
                 k_topk_rows<<<nr, NE, 0, ps>>>(agq_rlog_, 1, gsel_ + (size_t)o0 * TOPK, gw_ + (size_t)o0 * TOPK, gsh_ + o0, nullptr, nr);
+                PREFILL_LAUNCH_CHECK("k_topk_rows<<<nr,NE>>>", p_.ngpu);
                 int8_t* const xq = reinterpret_cast<int8_t*>(xho);
                 k_xh_to_q<64><<<nr, H / 16, 0, ps>>>(xho, xq, reinterpret_cast<float2*>(xq + H));
+                PREFILL_LAUNCH_CHECK("k_xh_to_q<64><<<nr,H/16>>>", p_.ngpu);
                 k_agq_pack<<<nr, H / 16, 0, ps>>>(xho, gsel_ + (size_t)o0 * TOPK, gw_ + (size_t)o0 * TOPK, gsh_ + o0,
                                                  reinterpret_cast<char*>(xb) + (size_t)o0 * AGQ_ROWB);
+                PREFILL_LAUNCH_CHECK("k_agq_pack<<<nr,H/16>>>", p_.ngpu);
                 KCHK("agq owner");
             }
             row_ag(1, o0, o1, ps, 0, rr, AGQ_ROWB);
+            PCHK("row_ag(agq)");
             k_agq_unpack<<<mc, H / 16, 0, ps>>>(reinterpret_cast<const char*>(xb) + (size_t)off * AGQ_ROWB, xhb + (size_t)off * H,
                                                gsel_ + (size_t)off * TOPK, gw_ + (size_t)off * TOPK, gsh_ + off, o0 - off, o1 - off);
+            PREFILL_LAUNCH_CHECK("k_agq_unpack<<<mc,H/16>>>", p_.ngpu);
             KCHK("agq unpack");
         } else if (sp && next) {
-            int rr[8];
+            int rr[2 * kMaxTp];
             for (int g = 0; g < p_.ngpu; g++) rr[2 * g] = rows_of(u, g), rr[2 * g + 1] = rows_of(u, g + 1);
             hc_rows(*next, Rb + (size_t)o0 * RW, injb + (size_t)o0 * HC, xb + (size_t)o0 * H, xhb + (size_t)o0 * H, o1 - o0, ps);
+            PCHK("hc_rows(sp next)");
             row_ag(2, o0, o1, ps, 0, rr);
+            PCHK("row_ag(sp next)");
             k_xh_to_x<<<64, 256, 0, ps>>>(xhb + (size_t)off * H, xb + (size_t)off * H, (size_t)mc * H / 2);
+            PREFILL_LAUNCH_CHECK("k_xh_to_x<<<64,256>>>", p_.ngpu);
         }
         CUDA_CHECK(cudaEventRecord(evd_[u], ps));
     };
@@ -10583,13 +10561,17 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
         tp3("before chunk");
         if (!spx) {
             if (li == PLE_LAYER) ple(L, 0, mc, nullptr);
+            PCHK("ple");
             tp3("ple");
             hc_read(L.hca, mc, true);
+            PCHK("hc_read(hca)");
             tp3("hc_read");
         }
         if ((dfl_ || cpt_cap_) && li >= 0) dfl_tap(li, mc, off, n);  // [q35-dflash-build] (x_ = the chunk's rows here; [q35-dfl-ctx] multi-prompt batches too)
+        PCHK("dfl_tap");
         if (L.full) qsa(L, li, 0, mc);
         else gdn(L, li, 0, mc);
+        PCHK("qsa / gdn(chunk)");
         tp3(L.full ? "qsa" : "gdn");
         if (pfm_) {
             if (c == pf_slast_[sg]) pf_swap(li < 0 ? LAYERS : li, sg, false);
@@ -10599,13 +10581,14 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
     };
     auto last_row_R = [&](cudaStream_t s, int ch) {  // the last row's residual (owned by one rank of the last unit)
         const int u = nu - 1;
-        int rr[8];
+        int rr[2 * kMaxTp];
         for (int g = 0; g < p_.ngpu; g++) {
             const bool has = n - 1 >= rows_of(u, g) && n - 1 < rows_of(u, g + 1);
             rr[2 * g] = has ? n - 1 : 0;
             rr[2 * g + 1] = has ? n : 0;
         }
         row_ag(4, rr[2 * p_.rank], rr[2 * p_.rank + 1], s, ch, rr);
+        PCHK("row_ag(last row)");
         xb_add(XB_MISC, (size_t)(rr[2 * p_.rank + 1] - rr[2 * p_.rank]) * RW * 4 * (p_.ngpu - 1));
     };
     // several prompts: the residual of every prompt-end row gathered from its owner, copied into mhR_ row j
@@ -10614,15 +10597,17 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
             const int row = pf_end_[j] - 1;
             int u = 0;
             while (ub[u + 1] <= row) u++;
-            int rr[8];
+            int rr[2 * kMaxTp];
             for (int g = 0; g < p_.ngpu; g++) {
                 const bool has = row >= rows_of(u, g) && row < rows_of(u, g + 1);
                 rr[2 * g] = has ? row : 0;
                 rr[2 * g + 1] = has ? row + 1 : 0;
             }
             row_ag(4, rr[2 * p_.rank], rr[2 * p_.rank + 1], s, ch, rr);
+            PCHK("row_ag(prompt end)");
             xb_add(XB_MISC, (size_t)(rr[2 * p_.rank + 1] - rr[2 * p_.rank]) * RW * 4 * (p_.ngpu - 1));
             k_copy_row<<<RW / 512, 512, 0, s>>>(mhR_ + (size_t)j * RW, Rb, nullptr, row);
+            PCHK("k_copy_row(prompt end)");
         }
     };
     auto reset_rows = [&]() { at_rows(0); posd_ = posd0; curpos_ = posd_; };
@@ -10666,6 +10651,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
             auto back = [&](int c, int uu) {
                 at_rows(chunk_off(c, n));
                 qsa_back(c & 1);
+                PCHK("qsa_back");
                 if (c == cb[uu + 1] - 1) {  // the unit's last chunk: its collective
                     CUDA_CHECK(cudaEventRecord(evp_[uu], st_));
                     ar_unit(uu, evp_[uu], spm, spm ? &L.hcm : nullptr, -1, XB_RS_MIX, &L);
@@ -10716,6 +10702,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
                     all8 = rows8_ws(L.dn_in8, H, chunk_off(c + 1, n) - chunk_off(c, n), st_) != nullptr;
                 if (all8) {
                     rows8(L.dn_in8, xb + (size_t)uoff * H, H, uinp_, 2 * kl * DK + 2 * vl * DV, un, st_);
+                    PCHK("rows8(dn_in unit)");
                     uin_L_ = &L;
                     uin_x0_ = xb + (size_t)uoff * H;
                     uin_n_ = un;
@@ -10733,6 +10720,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
             if (uout_) {
                 const int vl = p_.v1 - p_.v0, uoff = chunk_off(cb[u], n);
                 rows8(L.dn_out8, uab_, vl * DV, partb + (size_t)uoff * H, H, uin_n_, st_);
+                PCHK("rows8(dn_out unit)");
                 KCHK("dn pf unit out");
                 uout_ = false;
             }
@@ -10757,9 +10745,11 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
             reset_rows();
             at_rows(off);
             if (!spm) hc_read(L.hcm, mc, true);
+            PCHK("hc_read(hcm, MoE input)");
             if (p == 0 && pfs_use_) CUDA_CHECK(cudaStreamWaitEvent(st_, pfs_cp_[li & 1], 0));
             if (dbgh_) k_dbg_hash<<<64, 256, 0, st_>>>(reinterpret_cast<const unsigned*>(xh_), (size_t)mc * H / 2, dbgh_ + li * DBGK + 3);
             if (rowh_) k_row_hash<<<mc, 256, 0, st_>>>(reinterpret_cast<const unsigned*>(xh_), H / 2, mc, rowh_ + ((size_t)li * rowh_n_ + off) * 4, 0);
+            PCHK("k_dbg_hash / k_row_hash(in)");
             // MoE input quantized + routed by the mixer collectives (agq_on_): the routing rows of this part
             const bool pre = spm && agq_on_ && L.router8.q;
             int* const gs0 = gsel_; float* const gw0 = gw_; float* const gh0 = gsh_;
@@ -10768,6 +10758,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
             moe_last_part_ = p == np - 1;  // ([disk-tier-r45fix] review L7: dt_pfpred posts after the last part)
             moe_first_part_ = p == 0;      // ([disk-tier-r5bfix] review L4: the exact staging copies a layer's groups once, not per part)
             moe(L, mc);
+            PCHK("moe(L, part)");
             moe_last_part_ = true;
             moe_first_part_ = true;
             tpt("moe()");
@@ -10777,6 +10768,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
                 k_row_hash<<<mc, 256, 0, st_>>>(reinterpret_cast<const unsigned*>(part_), H, mc, rowh_ + ((size_t)li * rowh_n_ + off) * 4, 2);
                 k_row_hash<<<mc, 256, 0, st_>>>(reinterpret_cast<const unsigned*>(gsel_), TOPK, mc, rowh_ + ((size_t)li * rowh_n_ + off) * 4, 3);
                 k_row_l1<<<mc, 256, 0, st_>>>(part_, H, mc, rowl1_ + (size_t)li * rowh_n_ + off);
+                PCHK("k_row_hash(moe) / k_row_l1");
             }
             CUDA_CHECK(cudaEventRecord(evp_[u0], st_));
             for (int u = u0; u < u1; u++) {
@@ -10806,6 +10798,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
                 if (!trc_) { CUDA_CHECK(cudaHostAlloc((void**)&trc_, 64, cudaHostAllocMapped)); }
                 memset(trc_, 0, 64);
                 k_nancnt<<<256, 256, 0, st_>>>(Rb, (size_t)n * RW, trc_);
+                PCHK("k_nancnt");
                 const cudaError_t e = cudaStreamSynchronize(st_);
                 if (e != cudaSuccess || trc_[0] || li == LAYERS - 1)
                     fprintf(stderr, "[pftrace] rank %d batch %d (n %d, pos %d) layer %d: %s, non-finite residual %u\n", p_.rank, tb, n,
@@ -10821,8 +10814,10 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
     if (pfm_) {  // several prompts: the heads of the prompt ends (their residual rows gathered in mhR_)
         if (nend > 0) {
             ends_R(st_, 1);
+            PCHK("ends_R");
             R_ = mhR_;
             hc_read(mixer_, nend, false);
+            PCHK("hc_read(mixer, ends)");
             R_ = Rb;
             bool samp = false;
             for (int j = 0; j < nend; j++) samp = samp || sson_.at(hsl_h_[j]);
@@ -10832,16 +10827,20 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
                 head(nend, otok_);
                 ban_rows_ = nullptr;
             }
+            PCHK("head_sample_b / head(ends)");
         }
     } else {
     last_row_R(st_, 1);
+    PCHK("last_row_R");
     x_ = xb + (size_t)(n - 1) * H;
     xh_ = xhb + (size_t)(n - 1) * H;
     R_ = Rb + (size_t)(n - 1) * RW;
     hc_read(mixer_, 1, false);
+    PCHK("hc_read(mixer, last row)");
     R_ = Rb;
     if (sampling_) head_sample(1, otok_);
     else head(1, otok_);
+    PCHK("head_sample / head(last row)");
     }
     x_ = xb;
     xh_ = xhb;
@@ -10851,6 +10850,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
     if (pfm_)
         for (int j = 0; j < nend; j++) k_set_last_tok<<<1, 1, 0, st_>>>(mtok_, pf_end_[j], otok_ + j);
     else if (mtpb_last_) k_set_last_tok<<<1, 1, 0, st_>>>(mtok_, n, otok_);
+    PCHK("k_set_last_tok(MTP sp)");
     xb_base_ = 8;
     struct XbBase { int& b; ~XbBase() { b = 0; } } xbb{xb_base_};
     // [qfn-mtp-1row] a batch whose MTP block feeds no draft (not the prompt's last batch; several prompts: no prompt end
@@ -10872,14 +10872,18 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
             rows8(mtp_fce_, mtp_en_, H, mtp_fe_, H, nr, st_);
             rows8(mtp_fch_, mtp_hn_, H, mtp_fh_, H, nr * HC, st_);
             k_mtp_comb<<<nr, 512, 0, st_>>>(mtp_fe_, mtp_fh_, Ro);
+            PCHK("k_mtp_prep / rows8(mtp) / k_mtp_comb(sp)");
             KCHK("mtp prep sp");
             hc_rows(mtp_.hca, Ro, injb + (size_t)o0 * HC, xb + (size_t)o0 * H, xhb + (size_t)o0 * H, nr, st_);
+            PCHK("hc_rows(mtp hca sp)");
         }
-        int rr[8];
+        int rr[2 * kMaxTp];
         for (int g = 0; g < p_.ngpu; g++) rr[2 * g] = rows_k(u, g), rr[2 * g + 1] = rows_k(u, g + 1);
         row_ag(2, o0, o1, st_, 1, rr);
+        PCHK("row_ag(mtp mixin sp)");
         xb_add(XB_AG_MIXIN, (size_t)nr * H * 2 * (p_.ngpu - 1));
         k_xh_to_x<<<64, 256, 0, st_>>>(xhb + (size_t)off * H, xb + (size_t)off * H, (size_t)mc * H / 2);
+        PCHK("k_xh_to_x(mtp sp)");
         for (int c = cb[u]; c < cb[u + 1]; c++) {
             const int coff = chunk_off(c, n), cm = std::min(chunk_off(c + 1, n), nk) - coff;
             if (cm <= 0) continue;  // (one: a last chunk of only the last row)
@@ -10896,6 +10900,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
             ypend_ = false;
             if (kvo) qsa_kv(mtp_, cm);
             else qsa(mtp_, -1, 0, cm);
+            PCHK("qsa_kv / qsa(mtp sp)");
             if (pfm_) {
                 if (c == pf_slast_[sg]) pf_swap(LAYERS, sg, false);
                 rbcur_ = rbc0;
@@ -10914,11 +10919,13 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
         int* const mpos0 = mposd_;
         float* const rs0 = Rsave_;
         k_setpos<<<1, 1, 0, st_>>>(mpos0, cposd_ + 2 * cl, n - 1 - coff);
+        PCHK("k_setpos");
         posd_ = cposd_ + 2 * cl;
         sel_on_ = (selmask >> cl) & 1;
         Rsave_ = Rb + (size_t)(n - 1) * RW;
         // (no comm_begin_unit: its collectives continue the batch unit's LL indices, the same sequence on every rank)
-        mtp_core(1, false, mtok_ + n - 1, motok_, nullptr);  // (draft -> motok_, the chain input -> Rmin_)
+        mtp_core(1, false, mtok_ + n - 1, motok_, nullptr);
+        PCHK("mtp_core(last row)");  // (draft -> motok_, the chain input -> Rmin_)
         mposd_ = mpos0;
         Rsave_ = rs0;
         reset_rows();
@@ -10944,6 +10951,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
             reset_rows();
             at_rows(off);
             moe(mtp_, mc);
+            PCHK("moe(mtp, part)");
             CUDA_CHECK(cudaEventRecord(evp_[u0], st_));
             for (int u = u0; u < u1; u++) ar_unit(u, evp_[u0], true, nullptr, -1, XB_RS_MOE);
         }
@@ -10954,23 +10962,30 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
     if (pfm_) {  // several prompts: the MTP drafts of the prompt ends; their chain rows stay in mhR_ (prefill_multi)
         if (nend > 0) {
             ends_R(st_, 1);
+            PCHK("ends_R(mtp ends)");
             R_ = mhR_;
             hc_read(mtp_mixer_, nend, false);
+            PCHK("hc_read(mtp_mixer, ends)");
             R_ = Rb;
             head(nend, motok_, true);
+            PCHK("head(mtp ends)");
         }
         x_ = xb;
         xh_ = xhb;
         return;
     }
     last_row_R(st_, 1);
+    PCHK("last_row_R(mtp)");
     k_copy_row<<<RW / 512, 512, 0, st_>>>(Rmin_, Rb, nullptr, n - 1);  // the draft chain continues from the last row
+    PCHK("k_copy_row(mtp chain)");
     x_ = xb + (size_t)(n - 1) * H;
     xh_ = xhb + (size_t)(n - 1) * H;
     R_ = Rb + (size_t)(n - 1) * RW;
     hc_read(mtp_mixer_, 1, false);
+    PCHK("hc_read(mtp_mixer, 1)");
     R_ = Rb;
     head(1, motok_, true);
+    PCHK("head(mtp draft)");
     x_ = xb;
     xh_ = xhb;
 }
@@ -10985,6 +11000,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
             if (!w->xout_) return;
             k_xpar_align<<<1, 1, 0, w->st_>>>(w->xseq_, w->xqseq_);
             if (w->xouti_) k_xpar_align<<<1, 1, 0, w->st_>>>(w->xiseq_, w->xiseq_);
+            PREFILL_LAUNCH_CHECK("k_xpar_align", w->p_.ngpu);
             w->xstage_ = true;
             w->xq_k_ = w->xc_k_ = w->xi_k_ = 0;
             w->xce_rec_[0] = w->xce_rec_[1] = false;
@@ -11002,12 +11018,14 @@ void Worker::trunk_batch(int n, unsigned selmask) {
     ll_idx_ = 0;
     pfs_use_ = false;  // staged cold groups only in the overlapped multi-chunk path below (it issues the copies)
     k_step_bump<<<1, 1, 0, st_>>>(stepc_);
+    PCHK("k_step_bump(batch)");
     float* const Rb = R_;
     bf16* const plerb = pler_;
     int* const posd0 = posd_;
     const int nch = (n + PFM - 1) / PFM;
     if (p_.first()) {  // (later pipeline stages: the previous stage's rows, pp_in_rows before the graph or chunks below)
         k_embed<<<n, 256, 0, st_>>>(embed_, toks_, Rb);
+        PCHK("k_embed(batch)");
         KCHK("k_embed");
     } else if (pp_hov_) {
         // overlapped hop: chunk c's rows land on the copy stream while earlier chunks of the first layer compute
@@ -11016,6 +11034,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
         for (int c = 0; c < nch; c++) {
             const int off = c * PFM, mc = std::min(PFM, n - off);
             hop_in(Rb + (size_t)off * RW, pp_hin_ + (size_t)off * pp_rowb(), mc, hopst_);
+            PREFILL_LAUNCH_CHECK("hop_in(pp rows)", p_.ngpu);
             CUDA_CHECK(cudaEventRecord(hev_in_[c], hopst_));
         }
     }
@@ -11040,6 +11059,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
             CUDA_CHECK(cudaStreamWaitEvent(cst_, after, 0));
             static const int sc = env_int("FLASH_AROV_SPINC", 0);  // debug: lag the comm stream (ns)
             if (sc) k_spin<<<1, 1, 0, cst_>>>(sc);
+            PCHK("k_spin(AR lag)");
             static const bool fused = env_int("FLASH_ARHC", 1);  // residual update in the AR tail
             static const int ovb = env_int("QE_AR_OV_BLOCKS", 8);  // fused tail: 8 (sweep 4 / 8 / 12 / 16)
             if (p_.ngpu == 1) {  // 1-rank pipeline stage: the update straight from the partial (k_hc_write clears it)
@@ -11050,7 +11070,9 @@ void Worker::trunk_batch(int n, unsigned selmask) {
                               nullptr, -1, !fast);
                 k_hc_write<<<mc, 512, 0, cst_>>>(Rb + (size_t)off * RW, injb + (size_t)off * HC, yb + (size_t)off * H);
             }
+            PCHK("ar_chunk: allreduce_add_hc / allreduce_add / k_hc_write");
             steer(sli, mc, nullptr, cst_, Rb + (size_t)off * RW, nullptr, nullptr);  // layer output of the chunk's rows
+            PCHK("steer(chunk)");
             CUDA_CHECK(cudaEventRecord(evd_[c], cst_));
         };
         // cold expert groups of layer li + 2 by copy engine while layers li + 1 / li + 2 compute (prefill staging ring)
@@ -11069,6 +11091,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
                 else if (pp_hov_ && !p_.first()) CUDA_CHECK(cudaStreamWaitEvent(st_, hev_in_[c], 0));  // its input rows
                 static const int sm = env_int("FLASH_AROV_SPINM", 0);  // debug: lag compute
                 if (sm && ((li * 7 + c * 3 + p_.rank) % 5 == 0)) k_spin<<<1, 1, 0, st_>>>(sm);
+                PCHK("k_spin(compute lag)");
                 posd_ = cposd_ + 2 * c;
                 curpos_ = posd_;
                 sel_on_ = (selmask >> c) & 1;
@@ -11082,6 +11105,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
                 if (dfl_ || cpt_cap_) dfl_tap(li, mc, off, n);  // [q35-dflash-build]
                 if (L.full) qsa(L, li, 0, mc);
                 else gdn(L, li, 0, mc);
+                PCHK("ple / hc_read / dfl_tap / qsa / gdn(chunk)");
                 CUDA_CHECK(cudaEventRecord(evp_[c], st_));
                 ar_chunk(c, evp_[c], fastn > 0 && c == nch - 1);
             }
@@ -11096,8 +11120,10 @@ void Worker::trunk_batch(int n, unsigned selmask) {
             if (dbgh_) k_dbg_hash<<<64, 256, 0, st_>>>(reinterpret_cast<const unsigned*>(Rb), (size_t)n * RW, dbgh_ + li * DBGK);
             hc_read(L.hcm, n, true);
             if (dbgh_) k_dbg_hash<<<64, 256, 0, st_>>>(reinterpret_cast<const unsigned*>(x_), (size_t)n * H / 2, dbgh_ + li * DBGK + 3);
+            PCHK("k_nf_rows / k_dbg_hash / hc_read(hcm MoE in)");
             if (pfs_use_) CUDA_CHECK(cudaStreamWaitEvent(st_, pfs_cp_[li & 1], 0));
             moe(L, n);
+            PCHK("moe(L, batch)");
             if (pfs_use_ && li + 2 < p_.l1) {  // ring half li & 1 is free again: layer li + 2 goes there
                 CUDA_CHECK(cudaEventRecord(pfs_used_[li & 1], st_));
                 CUDA_CHECK(cudaStreamWaitEvent(dst_, pfs_used_[li & 1], 0));
@@ -11112,6 +11138,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
                     const int off = c * PFM, mc = std::min(PFM, n - off);
                     CUDA_CHECK(cudaStreamWaitEvent(hopst_, evd_[c], 0));
                     hop_out(Rb + (size_t)off * RW, (size_t)off, mc, hopst_);
+                    PREFILL_LAUNCH_CHECK("hop_out(pp rows)", p_.ngpu);
                 }
                 CUDA_CHECK(cudaEventRecord(hev_join_, hopst_));
                 CUDA_CHECK(cudaStreamWaitEvent(st_, hev_join_, 0));
@@ -11125,9 +11152,11 @@ void Worker::trunk_batch(int n, unsigned selmask) {
             ypend_ = false;
             R_ = Rb + (size_t)(n - 1) * RW;
             hc_read(mixer_, 1, false);
+            PCHK("hc_read(mixer, last row)");
             R_ = Rb;
             if (sampling_) head_sample(1, otok_);
             else head(1, otok_);
+            PCHK("head_sample / head(batch head)");
             return;
         }
         // trunk head of the last row first (its token is the last row's MTP input when this is the prompt's last batch),
@@ -11136,10 +11165,13 @@ void Worker::trunk_batch(int n, unsigned selmask) {
         ypend_ = false;
         R_ = Rb + (size_t)(n - 1) * RW;
         hc_read(mixer_, 1, false);
+        PCHK("hc_read(mixer, MTP head)");
         R_ = Rb;
         if (sampling_) head_sample(1, otok_);
         else head(1, otok_);
+        PCHK("head_sample / head(MTP head)");
         if (mtpb_last_) k_set_last_tok<<<1, 1, 0, st_>>>(mtok_, n, otok_);
+        PCHK("k_set_last_tok(batch MTP)");
         for (int c = 0; c < nch; c++) {
             const int off = c * PFM, mc = std::min(PFM, n - off);
             posd_ = cposd_ + 2 * c;
@@ -11150,13 +11182,16 @@ void Worker::trunk_batch(int n, unsigned selmask) {
             rows8(mtp_fce_, mtp_en_, H, mtp_fe_, H, mc, st_);
             rows8(mtp_fch_, mtp_hn_, H, mtp_fh_, H, mc * HC, st_);
             k_mtp_comb<<<mc, 512, 0, st_>>>(mtp_fe_, mtp_fh_, Rc);  // MTP residual rows in place
+            PCHK("k_mtp_prep / rows8(mtp) / k_mtp_comb(batch)");
             KCHK("mtp prep");
             R_ = Rc;
             inj_ = injb + (size_t)off * HC;
             part_ = partb + (size_t)off * H;
             ypend_ = false;
             hc_read(mtp_.hca, mc, true);
+            PCHK("hc_read(mtp hca, batch)");
             qsa(mtp_, -1, 0, mc);
+            PCHK("qsa(mtp, batch)");
             CUDA_CHECK(cudaEventRecord(evp_[c], st_));
             ar_chunk(c, evp_[c], fastn > 0 && c == nch - 1);
         }
@@ -11167,16 +11202,21 @@ void Worker::trunk_batch(int n, unsigned selmask) {
         curpos_ = posd_;
         for (int c = 0; c < nch; c++) CUDA_CHECK(cudaStreamWaitEvent(st_, evd_[c], 0));
         hc_read(mtp_.hcm, n, true);
+        PCHK("hc_read(mtp hcm, batch)");
         moe(mtp_, n);
+        PCHK("moe(mtp, batch)");
         CUDA_CHECK(cudaEventRecord(evm_, st_));
         for (int c = 0; c < nch; c++) ar_chunk(c, evm_, false);
         for (int c = 0; c < nch; c++) CUDA_CHECK(cudaStreamWaitEvent(st_, evd_[c], 0));  // join
         ypend_ = false;
         k_copy_row<<<RW / 512, 512, 0, st_>>>(Rmin_, Rb, nullptr, n - 1);  // the draft chain continues from the last row
+        PCHK("k_copy_row(batch mtp chain)");
         R_ = Rb + (size_t)(n - 1) * RW;
         hc_read(mtp_mixer_, 1, false);
+        PCHK("hc_read(mtp_mixer, 1)");
         R_ = Rb;
         head(1, motok_, true);
+        PCHK("head(mtp draft)");
         return;
     }
     for (int li = p_.l0; li < p_.l1; li++) {
@@ -11196,14 +11236,17 @@ void Worker::trunk_batch(int n, unsigned selmask) {
             if (g_kchk) pf_peek(p_.stage, p_.rank, li, L.full ? "after qsa" : "after gdn");
             hc_write(mc);
             flush_y(mc);
+            PCHK("ple / hc_read / dfl_tap / qsa / gdn / hc_write / flush_y(chunk)");
         }
         R_ = Rb;
         pler_ = plerb;
         posd_ = posd0;
         curpos_ = posd_;
         hc_read(L.hcm, n, true);
+        PCHK("hc_read(hcm, MoE in, layer)");
         if (g_kchk) pf_peek(p_.stage, p_.rank, li, "before moe");
         moe(L, n);
+        PCHK("moe(L, layer)");
         if (p_.ngpu == 1) {  // 1-rank pipeline stage: no all-reduce, the update reads the partial (roles swapped back below)
             std::swap(y_, part_);
         } else {
@@ -11217,16 +11260,20 @@ void Worker::trunk_batch(int n, unsigned selmask) {
         KCHK("AR batch");
         ypend_ = true;
         flush_y(n);
+        PCHK("allreduce_add / flush_y(layer)");
         if (p_.ngpu == 1) std::swap(y_, part_);
         steer(li, n, nullptr, st_, R_, nullptr, nullptr);
+        PCHK("steer(layer)");
         if (g_kchk) pf_peek(p_.stage, p_.rank, li, "layer end");
     }
     if (!p_.last()) return;  // pipeline stage before the last: Rb holds the rows for the next stage
     R_ = Rb + (size_t)(n - 1) * RW;  // only the last row needs the head
     hc_read(mixer_, 1, false);
+    PCHK("hc_read(mixer, batch tail)");
     R_ = Rb;
     if (sampling_) head_sample(1, otok_);
     else head(1, otok_);
+    PCHK("head_sample / head(batch tail)");
 }
 
 // [q4pf-hcfuse] one-rank, single-stage prefill trunk (one card holding every layer). The overlapped path above exists to
@@ -11342,29 +11389,38 @@ void Worker::trunk_batch_1r(int n, unsigned selmask) {
     for (int li = p_.l0; li < p_.l1; li++) {
         Layer& L = L_[li];
         cp_wait(li);  // [q4cp] the previous batch's state / K / V of this layer (the other card)
+        PCHK("cp_wait(layer)");
         if (li == PLE_LAYER) {  // the PLE gate reads and writes R: the update first
             if (pend) k_hc_write<<<n, 512, 0, st_>>>(Rb, injb, partb);
+            PCHK("k_hc_write(PLE flush)");
             pend = false;
             for (int c = 0; c < nch; c++) {
                 chunk(c);
                 ple(L, 0, std::min(PFM, n - c * PFM), nullptr);
             }
+            PCHK("ple(chunk)");
             whole();
         }
         hc_read_pf1(L.hca, n, pend);
+        PCHK("hc_read_pf1(hca)");
         if (dfl_ || cpt_cap_) dfl_tap(li, n, 0, n);  // [q35-dflash-build] (x_ = the whole batch here)
+        PCHK("dfl_tap(1r)");
         for (int c = 0; c < nch; c++) {
             chunk(c);
             const int mc = std::min(PFM, n - c * PFM);
             if (L.full) qsa(L, li, 0, mc);
             else gdn(L, li, 0, mc);
         }
+        PCHK("qsa / gdn(1r chunk)");
         whole();
         cp_snap(li);  // [q35-d3-ckpt] this layer's state at the batch end (checkpoint batches only), before the push
         cp_push(li);  // [q4cp] this layer's state / K / V -> the other card
+        PCHK("cp_snap / cp_push");
         hc_read_pf1(L.hcm, n, true);  // + the mixer's update
+        PCHK("hc_read_pf1(hcm)");
         if (pfs_use_) CUDA_CHECK(cudaStreamWaitEvent(st_, pfs_cp_[li & 1], 0));
         moe(L, n);
+        PCHK("moe(L, 1r)");
         if (pfs_use_ && li + 2 < p_.l1) {  // ring half li & 1 is free again: layer li + 2 goes there
             CUDA_CHECK(cudaEventRecord(pfs_used_[li & 1], st_));
             CUDA_CHECK(cudaStreamWaitEvent(dst_, pfs_used_[li & 1], 0));
@@ -11373,27 +11429,32 @@ void Worker::trunk_batch_1r(int n, unsigned selmask) {
         pend = true;
     }
     if (pend) k_hc_write<<<n, 512, 0, st_>>>(Rb, injb, partb);
+    PCHK("k_hc_write(1r final update)");
     KCHK("pf1 trunk");
     ypend_ = false;
     if (!mtpb_) cp_snap(LAYERS);  // [q35-d3-ckpt] no MTP block in this batch: its key tail as it is
     if (!p_.last()) return;  // pipeline stage before the last: Rb holds the rows for the next stage (pp_out_rows)
     R_ = Rb + (size_t)(n - 1) * RW;  // trunk head of the last row (as the overlapped path)
     hc_read(mixer_, 1, false);
+    PCHK("hc_read(mixer, 1r head)");
     R_ = Rb;
     if (sampling_) head_sample(1, otok_);
     else head(1, otok_);
+    PCHK("head_sample / head(1r head)");
     if (!mtpb_) return;
     // the MTP block as a 41st layer, as in the overlapped path (serial updates instead of the comm stream).
     // [q4pf-mtpkv] as the sequence-parallel path ([qfn-mtp-1row]): a batch that feeds no draft writes only the MTP K/V
     // + indexer keys (FLASH_MTPB_KV=0: the whole layer); the prompt's last batch does that for every row but the last
     // and runs the whole layer for the last row alone (mtp_core; FLASH_MTP_1ROW=0: the whole layer for every row)
     if (mtpb_last_) k_set_last_tok<<<1, 1, 0, st_>>>(mtok_, n, otok_);
+    PCHK("k_set_last_tok(1r MTP)");
     static const bool kvo_on = env_int("FLASH_MTPB_KV", 1);
     static const bool one_on = env_int("FLASH_MTP_1ROW", 1);
     const bool one = kvo_on && one_on && mtpb_last_;
     const bool kvo = kvo_on && (!mtpb_last_ || one);
     const int nk = one ? n - 1 : n;
     cp_wait(LAYERS);  // [q4cp] the MTP layer's K / V of the previous batch
+    PCHK("cp_wait(LAYERS)");
     for (int c = 0; c < nch; c++) {
         const int off = c * PFM, mc = std::min(PFM, nk - off);
         if (mc <= 0) continue;
@@ -11405,29 +11466,36 @@ void Worker::trunk_batch_1r(int n, unsigned selmask) {
         rows8(mtp_fce_, mtp_en_, H, mtp_fe_, H, mc, st_);
         rows8(mtp_fch_, mtp_hn_, H, mtp_fh_, H, mc * HC, st_);
         k_mtp_comb<<<mc, 512, 0, st_>>>(mtp_fe_, mtp_fh_, Rc);
+        PCHK("k_mtp_prep / rows8(mtp) / k_mtp_comb(1r)");
         KCHK("mtp prep");
         R_ = Rc;
         inj_ = injb + (size_t)off * HC;
         part_ = partb + (size_t)off * H;
         ypend_ = false;
         hc_read(mtp_.hca, mc, true);
+        PCHK("hc_read(mtp hca, 1r)");
         if (kvo) { qsa_kv(mtp_, mc); continue; }
         qsa(mtp_, -1, 0, mc);
+        PCHK("qsa(mtp, 1r)");
         k_hc_write<<<mc, 512, 0, st_>>>(Rc, inj_, part_);
+        PCHK("k_hc_write(mtp 1r)");
     }
     whole();
     if (!one) cp_snap(LAYERS);  // [q35-d3-ckpt] (before the push: the peer's next one overwrites the key tail)
     cp_push(LAYERS);  // [q4cp]
+    PCHK("cp_snap / cp_push(LAYERS)");
     if (one) {  // the last row: the whole MTP layer for it alone (its trunk residual row is untouched above)
         ypend_ = false;
         const int cl = (n - 1) / PFM, coff = cl * PFM;
         int* const mpos0 = mposd_;
         float* const rs0 = Rsave_;
         k_setpos<<<1, 1, 0, st_>>>(mpos0, cposd_ + 2 * cl, n - 1 - coff);
+        PCHK("k_setpos");
         posd_ = cposd_ + 2 * cl;
         sel_on_ = (selmask >> cl) & 1;
         Rsave_ = Rb + (size_t)(n - 1) * RW;
         mtp_core(1, false, mtok_ + n - 1, motok_, nullptr);
+        PCHK("mtp_core(last row)");
         mposd_ = mpos0;
         Rsave_ = rs0;
         whole();
@@ -11441,14 +11509,20 @@ void Worker::trunk_batch_1r(int n, unsigned selmask) {
         return;
     }
     hc_read(mtp_.hcm, n, true);
+    PCHK("hc_read(mtp hcm, 1r)");
     moe(mtp_, n);
+    PCHK("moe(mtp, 1r)");
     k_hc_write<<<n, 512, 0, st_>>>(Rb, injb, partb);
+    PCHK("k_hc_write(mtp 1r final)");
     ypend_ = false;
     k_copy_row<<<RW / 512, 512, 0, st_>>>(Rmin_, Rb, nullptr, n - 1);
+    PCHK("k_copy_row(mtp 1r chain)");
     R_ = Rb + (size_t)(n - 1) * RW;
     hc_read(mtp_mixer_, 1, false);
+    PCHK("hc_read(mtp_mixer, 1)");
     R_ = Rb;
     head(1, motok_, true);
+    PCHK("head(mtp draft)");
 }
 
 // ---- [q4cp] context-parallel prefill: two one-card workers, batches alternating between the cards
@@ -12279,6 +12353,7 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
     // stage's rows out of it after the launch; both on the stream, outside the graph
     peek("before pp_in_rows");
     if (!pp_hov_) pp_in_rows(pfb_.R, n);
+    PREFILL_LAUNCH_CHECK("pp_in_rows", p_.ngpu);
     peek("after pp_in_rows");
     gprio_rows_ = n;  // (graph node priorities for big batches only, inst_graph)
     // the PLE rows outside the graph ([qfn-pf-bgap]): from the caller's pinned rows or this worker's staging buffer
@@ -12300,8 +12375,10 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
         if (mtpb_) CUDA_CHECK(cudaMemcpyAsync(mtok_, pfh_mt_, (size_t)n * 4, cudaMemcpyHostToDevice, st_));
         bt_clear_y(n);
         comm_begin_unit(ctr_, st_);
+        PREFILL_LAUNCH_CHECK("comm_begin_unit", p_.ngpu);
         peek("before trunk_batch");
         trunk_batch(n, sel);
+        PREFILL_LAUNCH_CHECK("trunk_batch", p_.ngpu);
         peek("after trunk_batch");
         if (cp_peer_) {  // join the pushes
             CUDA_CHECK(cudaEventRecord(cpjn_, cpst_));
@@ -12312,6 +12389,7 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
     });
     peek("after run_cached / before pp_out_rows");
     if (!pp_hov_) pp_out_rows(pfb_.R, n);
+    PREFILL_LAUNCH_CHECK("pp_out_rows", p_.ngpu);
     peek("after pp_out_rows");
     pp_hov_ = false;
     pp_hin_ = nullptr;
@@ -12438,6 +12516,7 @@ void Worker::pf_swap(int li, int seg, bool load) {
     a.sstep = stepcs_;
     a.load = load ? 1 : 0;
     k_pf_swap<<<64, 256, 0, st_>>>(a);
+    PCHK("k_pf_swap");
     KCHK("k_pf_swap");
 }
 
@@ -12637,7 +12716,9 @@ void Worker::prefill_multi(const PfSeg* sg, int nseg, const int* tokens, const b
         CUDA_CHECK(cudaMemcpyAsync(hsl_d_, hsl_h_, PFSEG_MAX * 4, cudaMemcpyHostToDevice, st_));
         bt_clear_y(n);
         comm_begin_unit(ctr_, st_);
+        PREFILL_LAUNCH_CHECK("comm_begin_unit", p_.ngpu);
         trunk_batch(n, sel);
+        PREFILL_LAUNCH_CHECK("trunk_batch", p_.ngpu);
         if (nend > 0) {
             CUDA_CHECK(cudaMemcpyAsync(pfmo_h_, otok_, (size_t)nend * 4, cudaMemcpyDeviceToHost, st_));
             if (mtpb_) CUDA_CHECK(cudaMemcpyAsync(pfmo_h_ + PFSEG_MAX, motok_, (size_t)nend * 4, cudaMemcpyDeviceToHost, st_));
