@@ -6,6 +6,7 @@
 #include "../drv_gate.h"
 #define QE_FLASH_DEV_TU  // [q35-int6-rev L4] the one TU whose c_grp_bytes is set (flash.h)
 #include "flash.h"
+#include "slot_down.h"
 #include "pp_plan.h"
 #include "../slot_policy.h"
 #include "../lk_budget.h"
@@ -582,6 +583,14 @@ void Worker::rows8(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m
 }
 static const bool g_kchk = env_int("FLASH_KCHK", 0);
 #define KCHK(name) do { if (g_kchk) { cudaError_t e_ = cudaDeviceSynchronize(); if (e_ != cudaSuccess) { fprintf(stderr, "kernel %s: %s\n", name, cudaGetErrorString(e_)); exit(1); } } } while (0)
+// First observation on this host thread, not necessarily the source of an asynchronous error.
+static void pf_peek(int stage, int rank, int layer, const char* boundary) {
+    const cudaError_t e = cudaPeekAtLastError();
+    if (e == cudaSuccess) return;
+    fprintf(stderr, "[FLASH_KCHK] stage=%d rank=%d layer=%d first observed at %s: %s (%d)\n",
+            stage, rank, layer, boundary, cudaGetErrorName(e), (int)e);
+    exit(1);
+}
 
 // Several workers whose kernels wait on each other on one card (TP ranks sharing a card: a TP4 test on 3 cards,
 // devices 0,1,2,2): a spin-waiting kernel of one rank can hold every SM while the peer rank's producer kernel waits for
@@ -1509,6 +1518,8 @@ struct I8Block {
     const bf16* s;     // [rows][ld / 128]
     int ld, rows, cols;
     int dr, dc;        // destination row / col offset (dc % 128 == 0, source column offset already in q / s)
+    bool ob = false;   // codes stored offset-binary (u = w + 128, the qfn-int8-v2 .weight_packed bytes): converted
+                       // to the two's-complement domain of tile_w8 here, on the host (the only per-format step)
 };
 W8 load_w8i(int n, int k, const std::vector<I8Block>& blocks, Worker* w, void* (Worker::*alloc)(size_t), cudaStream_t s) {
     std::vector<int8_t> hq((size_t)n * k, 0);
@@ -1516,7 +1527,12 @@ W8 load_w8i(int n, int k, const std::vector<I8Block>& blocks, Worker* w, void* (
     for (auto& b : blocks) {
         CHECK(b.ld % 128 == 0 && b.cols % 128 == 0 && b.dc % 128 == 0, "load_w8i: block not aligned to 128");
         for (int i = 0; i < b.rows; i++) {
-            memcpy(&hq[(size_t)(b.dr + i) * k + b.dc], b.q + (size_t)i * b.ld, b.cols);
+            if (!b.ob) memcpy(&hq[(size_t)(b.dr + i) * k + b.dc], b.q + (size_t)i * b.ld, b.cols);
+            else {  // bytes ^ 0x80 = the two's-complement code (words of 8 bytes: ld, cols and dc are multiples of 128)
+                const uint64_t* src = (const uint64_t*)(b.q + (size_t)i * b.ld);
+                uint64_t* dst = (uint64_t*)&hq[(size_t)(b.dr + i) * k + b.dc];
+                for (size_t j = 0, e = (size_t)b.cols / 8; j < e; j++) dst[j] = src[j] ^ 0x8080808080808080ull;
+            }
             memcpy(&hs[(size_t)(b.dr + i) * (k / 128) + b.dc / 128], b.s + (size_t)i * (b.ld / 128), b.cols / 128 * 2);
         }
     }
@@ -1532,6 +1548,28 @@ W8 load_w8i(int n, int k, const std::vector<I8Block>& blocks, Worker* w, void* (
     tile_w8(dq, ds, n, k, const_cast<uint4*>(out.q), const_cast<bf16*>(out.s), s);
     CUDA_CHECK(cudaStreamSynchronize(s));
     return out;
+// a qfn-int8-v2 checkpoint tensor (the offset-binary .weight_packed I32 bytes + .weight_scale, validated against its
+// logical shape) sliced into rows [r0, r0+rows) and columns [c0, c0+cols) -> W8. Same destination as load_w8 /
+// load_w8i (the main kernels' W8 layout); the format's offset-binary codes are converted in the staging copy
+struct PackedSel { const char* base; int r0, rows, c0, cols, dr, dc; };  // cols / c0 in codes (c0 % 128 == 0)
+W8 load_w8p(const SafeTensors& st, int n, int k, const std::vector<PackedSel>& sels, Worker* w,
+            void* (Worker::*alloc)(size_t), cudaStream_t s) {
+    std::vector<I8Block> blocks;
+    for (auto& sl : sels) {
+        const auto& q = st.get(std::string(sl.base) + ".weight_packed");
+        const auto& sc = st.get(std::string(sl.base) + ".weight_scale");
+        CHECK(q.shape.size() == 2, "load_w8p %s: rank-2 packed matrix expected", sl.base);
+        const long long logical_k = q.shape[1] * 4;
+        checkpoint_detail::validate_int8_tensor(st, sl.base, {q.shape[0], logical_k});  // recorded header + companions
+        CHECK(sl.c0 >= 0 && sl.cols > 0 && (sl.c0 % 128) == 0 && (sl.cols % 128) == 0 && sl.r0 >= 0 &&
+              sl.r0 + sl.rows <= q.shape[0] && sl.c0 + sl.cols <= logical_k,
+              "load_w8p %s: slice [%d, %d) x [%d, %d) outside [%lld, %lld]", sl.base, sl.r0, sl.r0 + sl.rows,
+              sl.c0, sl.c0 + sl.cols, q.shape[0], logical_k);
+        blocks.push_back({(const int8_t*)q.data + (size_t)sl.r0 * logical_k + sl.c0,
+                          (const bf16*)sc.data + ((size_t)sl.r0 * logical_k + sl.c0) / 128,
+                          (int)logical_k, sl.rows, sl.cols, sl.dr, sl.dc, true});
+    }
+    return load_w8i(n, k, blocks, w, alloc, s);
 }
 W16 load_w16(int n, int k, const std::vector<Bf16Block>& blocks, Worker* w, void* (Worker::*alloc)(size_t), cudaStream_t s) {
     std::vector<bf16> h((size_t)n * k, __float2bfloat16(0.f));
@@ -1667,7 +1705,15 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                 CHECK(chk(d + "in_proj_z", NZ, H) == in_i8, "flash: %s in_proj_qkv / in_proj_z: mixed BF16 / INT8", d.c_str());
             }
             if (out8) out_i8 = chk(d + "out_proj", H, NZ);
-            if (in8 && in_i8) {
+            if (g_int8()) {  // QFN INT8: the GDN projections as OB-packed matrices -> the W8 slots the DeltaNet kernels take
+                const std::string pq = d + "in_proj_qkv", pz = d + "in_proj_z";
+                L.dn_in8 = load_w8p(st, 2 * kl * DK + 2 * vl * DV, H,
+                                    {{pq.c_str(), p_.k0 * DK, kl * DK, 0, H, 0, 0},
+                                     {pq.c_str(), LNK * DK + p_.k0 * DK, kl * DK, 0, H, kl * DK, 0},
+                                     {pq.c_str(), 2 * LNK * DK + p_.v0 * DV, vl * DV, 0, H, 2 * kl * DK, 0},
+                                     {pz.c_str(), p_.v0 * DV, vl * DV, 0, H, 2 * kl * DK + vl * DV, 0}},
+                                    this, A, st_);
+            } else if (in8 && in_i8) {
                 const int8_t* qkv = (const int8_t*)T(st, d + "in_proj_qkv.weight").data;
                 const int8_t* z = (const int8_t*)T(st, d + "in_proj_z.weight").data;
                 const bf16* sq = B(st, d + "in_proj_qkv.weight_scale");
@@ -1698,7 +1744,10 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                               0, -1, false, this, A, st_);
             }
             static_assert(DV % 128 == 0, "out_proj column slices must start on a 128 group");
-            if (out8 && out_i8)  // columns v0*DV .. v1*DV of [H, LNV*DV]: the scale columns start at v0*DV/128
+            if (g_int8()) {
+                const std::string po = d + "out_proj";
+                L.dn_out8 = load_w8p(st, H, vl * DV, {{po.c_str(), 0, H, p_.v0 * DV, vl * DV, 0, 0}}, this, A, st_);
+            } else if (out8 && out_i8)  // columns v0*DV .. v1*DV of [H, LNV*DV]: the scale columns start at v0*DV/128
                 L.dn_out8 = load_w8i(H, vl * DV, {{(const int8_t*)T(st, d + "out_proj.weight").data + (size_t)p_.v0 * DV,
                                                    B(st, d + "out_proj.weight_scale") + (size_t)p_.v0 * DV / 128, LNV * DV, H, vl * DV, 0, 0}},
                                      this, A, st_);
@@ -1745,7 +1794,27 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
             qb.push_back({B(st, a + "k_proj.weight"), H, NKV * HD, H, nqp * HD + ql * HD, 0});
             qb.push_back({B(st, a + "v_proj.weight"), H, NKV * HD, H, nqp * HD + ql * HD + NKV * HD, 0});
             }
-            if (q4) {  // [q35-i4a-qsa] INT4 g128 checkpoint (opt-in): the same rows, packed
+            if (g_int8()) {  // QFN INT8: the OB-packed QSA projections load into the same W8 destinations the BF16
+                             // path quantizes to (the format only changes where the codes come from)
+                const std::string qp = a + "q_proj", kp = a + "k_proj", vp = a + "v_proj", op = a + "o_proj";
+                std::vector<PackedSel> qs;
+                for (int h = 0; h < nqp; h++) qs.push_back({qp.c_str(), (qh0 + h) * 2 * HD, HD, 0, H, h * HD, 0});
+                for (int h = p_.q0; h < p_.q1; h++) qs.push_back({qp.c_str(), h * 2 * HD + HD, HD, 0, H, nqp * HD + (h - p_.q0) * HD, 0});
+                qs.push_back({kp.c_str(), 0, NKV * HD, 0, H, nqp * HD + ql * HD, 0});
+                qs.push_back({vp.c_str(), 0, NKV * HD, 0, H, nqp * HD + ql * HD + NKV * HD, 0});
+                L.qkv = load_w8p(st, nqp * HD + ql * HD + 2 * NKV * HD, H, qs, this, A, st_);
+                if (qx_on_) {
+                    std::vector<PackedSel> xs;
+                    int j = 0;
+                    for (int g = 0; g < p_.ngpu; g++)
+                        if (g != p_.rank)
+                            for (int h = g * QPC(p_); h < (g + 1) * QPC(p_); h++, j++)
+                                xs.push_back({qp.c_str(), h * 2 * HD, HD, 0, H, j * HD, 0});
+                    L.qx = load_w8p(st, j * HD, H, xs, this, A, st_);
+                    if (!qxb_) qxb_ = (float*)dalloc((size_t)PFM * L.qx.n * 4);
+                }
+                L.o = load_w8p(st, H, ql * HD, {{op.c_str(), 0, H, p_.q0 * HD, ql * HD, 0, 0}}, this, A, st_);
+            } else if (q4) {  // [q35-i4a-qsa] INT4 g128 checkpoint (opt-in): the same rows, packed
                 CHECK(st.has(a + "k_proj.weight_packed") && st.has(a + "v_proj.weight_packed") && st.has(a + "o_proj.weight_packed"),
                       "flash: %s: q_proj packed INT4 but k / v / o_proj not", a.c_str());
                 std::vector<RowSel> qr;
@@ -1812,6 +1881,11 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
         }
         if (li == PLE_LAYER) {
             const std::string pl = pre + "ple.";
+            if (g_int8()) {  // QFN INT8: the OB-packed PLE key / value -> the same W8 slots the BF16 path quantizes to
+                const std::string pk = pl + "key_proj", pv = pl + "value_proj";
+                L.ple_key8 = load_w8p(st, RW, H, {{pk.c_str(), 0, RW, 0, H, 0, 0}}, this, A, st_);
+                L.ple_val8 = load_w8p(st, H, H, {{pv.c_str(), 0, H, 0, H, 0, 0}}, this, A, st_);
+            } else
 #ifdef QE_Q35
             if (st.has(pl + "key_proj.weight")) {  // [q35-nf4] BF16 key / value (A-NF4): INT8 g128 at load (quantize_w8)
                 for (auto [n, r] : {std::pair<const char*, int>{"key_proj.weight", RW}, {"value_proj.weight", H}}) {  // [q35-nf4 L7]
@@ -1859,14 +1933,23 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
         const SafeTensors& ms = *mst;
         load_layer(ms, mtp_, "mtp.layers.0.", -1);
         mtp_mixer_ = hc_from(ms, "mtp.hyper_connection_mixer.", false);
-        mtp_fce_ = load_w8(H, H, {{B(ms, "mtp.fc_embedding.weight"), H, H, H, 0, 0}}, this, A, st_);
-        mtp_fch_ = load_w8(H, H, {{B(ms, "mtp.fc_hidden.weight"), H, H, H, 0, 0}}, this, A, st_);
+        if (g_int8()) {
+            // mtp.fc_embedding is stored [H, 2H] = [token_embedding | hidden] -> hidden (the format spec in checkpoint.h):
+            // the step applies it to the token-embedding vector alone (fc_hidden carries the hidden half, see the
+            // R = fc_embedding(en) + fc_hidden(hn) prefill kernel), so the load takes its first H columns; [H, H]
+            // matrices (fc_hidden) take the full tensor
+            mtp_fce_ = load_w8p(ms, H, H, {{"mtp.fc_embedding", 0, H, 0, H, 0, 0}}, this, A, st_);
+            mtp_fch_ = load_w8p(ms, H, H, {{"mtp.fc_hidden", 0, H, 0, H, 0, 0}}, this, A, st_);
+        } else {
+            mtp_fce_ = load_w8(H, H, {{B(ms, "mtp.fc_embedding.weight"), H, H, H, 0, 0}}, this, A, st_);
+            mtp_fch_ = load_w8(H, H, {{B(ms, "mtp.fc_hidden.weight"), H, H, H, 0, 0}}, this, A, st_);
+        }
         mtp_pre_e_ = bf_dev(B(ms, "mtp.pre_fc_norm_embedding.weight"), H);
         mtp_pre_h_ = bf_dev(B(ms, "mtp.pre_fc_norm_hidden.weight"), RW);
         has_mtp_ = true;
     }
     if (p_.last()) {  // (pipeline: the head lives on the last stage only)
-        const bf16* lm = B(st, "lm_head.weight");
+        const bf16* lm = B(st, "lm_head.weight");  // QFN conversion preserves the shared head in BF16.
         const int nv = p_.voc1 - p_.voc0;
         // rows permuted: the draft vocabulary of this slice first (its first ndraft_ rows are the draft head), map_ =
         // local row -> token id
@@ -2184,8 +2267,12 @@ void Worker::view_groups(Layer& L, int li, const SafeTensors& st, const std::str
 #endif
 }
 
+// [q35-int6] the group size on this worker's card (device code reads c_grp_bytes); also used by the INT8 group load
+// of the Flash-Next build (set once from the checkpoint format, ckpt_format_init)
+static void set_grp_bytes_dev() { CUDA_CHECK(cudaMemcpyToSymbol(c_grp_bytes, &g_grp_bytes, sizeof(size_t))); }
+
 #ifdef QE_Q35
-// [q35-nf4] INT4-order expert words (repack_w4: nibble j = fragment slot j / j + 4) -> the NF4 order of the WF 1 kernels
+// [q35-nf4] INT4-order expert words (repack_w4: nibble j = fragment slot j | slot j + 4 << 4) -> the NF4 order of the WF 1 kernels
 // (byte j = slot j | slot j + 4 << 4: one byte per fragment register; gemv_h16.cuh xh_dequant_nf4, flash_pfq.cuh
 // q_dequant_nf4)
 __global__ void k_nf4_order(uint32_t* __restrict__ w, size_t n) {
@@ -2313,6 +2400,7 @@ char* Worker::load_sh8(const SafeTensors& st, const std::string& pre, int g) {
 }
 #endif
 void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre, const std::vector<char>& isc) {
+    const bool int8 = g_int8();
     prefetch_experts(st, pre, true);
 #ifdef QE_Q35
     bool sh8 = false;  // [q35-nf4] the shared expert as INT8 records (its group slots stay unused)
@@ -2329,6 +2417,8 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     constexpr bool sh8 = false;
     constexpr bool i6 = false;
 #endif
+    set_grp_bytes_dev();  // the group size on this card's device (INT8 checkpoints: 998,400 B groups)
+    if (int8) L.wf = 1;   // INT8 experts: the W8 record path (job_s8 bit 0, the WF 1 kernels)
     // local expert groups: gate rows [128g, 128g + 128) + up rows [640 + 128g, ...) GLU-interleaved, down
     // columns [128g, 128g + 128); the shared expert (512) from its own tensors (same layout, 1 expert)
     // cold experts (routing statistics, --cold): their groups in pinned host memory, read over PCIe
@@ -2381,16 +2471,30 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     }
 #endif
     const std::string ep = pre + "mlp.experts.", sp = pre + "mlp.shared_expert.";
+    // (the INT8 checkpoint stores the shared expert as separate gate / up / down matrices: the gather reassembles the
+    // group records from gate_proj for the gate half and up_proj for the up half, q[1][0..1] carries gate / its scale)
     const TensorInfo* q[2][4] = {{&T(st, ep + "gate_up_proj.weight_packed"), &T(st, ep + "gate_up_proj.weight_scale"),
                                   &T(st, ep + "down_proj.weight_packed"), &T(st, ep + "down_proj.weight_scale")},
-                                 {sh8 ? nullptr : &T(st, sp + "gate_up_proj.weight_packed"), sh8 ? nullptr : &T(st, sp + "gate_up_proj.weight_scale"),
-                                  sh8 ? nullptr : &T(st, sp + "down_proj.weight_packed"), sh8 ? nullptr : &T(st, sp + "down_proj.weight_scale")}};
+                                 {sh8 ? nullptr : &T(st, sp + (int8 ? "gate_proj." : "gate_up_proj.") + "weight_packed"),
+                                  sh8 ? nullptr : &T(st, sp + (int8 ? "gate_proj." : "gate_up_proj.") + "weight_scale"),
+                                  sh8 ? nullptr : &T(st, sp + "down_proj.weight_packed"),
+                                  sh8 ? nullptr : &T(st, sp + "down_proj.weight_scale")}};
+    const TensorInfo* upq = int8 ? &T(st, sp + "up_proj.weight_packed") : nullptr;  // (the up half of the shared group)
+    const TensorInfo* ups = int8 ? &T(st, sp + "up_proj.weight_scale") : nullptr;
+    if (int8) {  // the five converted expert tensors, against the shapes the checkpoint header records
+        checkpoint_detail::validate_int8_tensor(st, ep + "gate_up_proj", {(long long)NE, (long long)2 * INTER, (long long)H});
+        checkpoint_detail::validate_int8_tensor(st, ep + "down_proj", {(long long)NE, (long long)H, (long long)INTER});
+        checkpoint_detail::validate_int8_tensor(st, sp + "gate_proj", {INTER, H});
+        checkpoint_detail::validate_int8_tensor(st, sp + "up_proj", {INTER, H});
+        checkpoint_detail::validate_int8_tensor(st, sp + "down_proj", {H, INTER});
+    }
     // staging of CH groups per batch, one record per group: gate_up rows [256][320] int32 + [256][20] f16, down
     // [2560][16] int32 + [2560][1] f16. Two pinned host + device buffers: the gather of batch j + 1 (FLASH_LOAD_THREADS
     // threads, the small row copies out of the mapped file are the cost) overlaps the copy and repack of batch j
     constexpr int CH = 64;
-    const size_t gqw = (size_t)2 * GRP * (H / 8), gsw = (size_t)2 * GRP * (H / 128);
-    const size_t dqw = (size_t)H * (GRP / 8), dsw = (size_t)H;
+    const int pack = int8 ? 4 : 8;  // codes per int32 staging word (INT4 nibbles / INT8 offset-binary bytes)
+    const size_t gqw = (size_t)2 * GRP * (H / pack), gsw = (size_t)2 * GRP * (H / 128);
+    const size_t dqw = (size_t)H * (GRP / pack), dsw = (size_t)H;
     // [q35-int6] + the high bits (2-bit fields, 16 per int32 in column order; gate_up rows already GLU-interleaved)
     const size_t ghw = i6 ? (size_t)2 * GRP * (H / 16) : 0, dhw = i6 ? (size_t)H * (GRP / 16) : 0;
     const size_t SG = (gqw * 4 + gsw * 2 + dqw * 4 + dsw * 2 + ghw * 4 + dhw * 4 + 255) / 256 * 256;
@@ -2429,28 +2533,42 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     const int dt_li = (int)(&L - L_.data());
     char* hbuf = g_hs.get(2 * CH * SG);
     char* dbuf = (char*)g_s1.get(2 * CH * SG);
-    char* tmp = (char*)g_s2.get(gqw * 4 + gsw * 2);
+    char* tmp = int8 ? nullptr : (char*)g_s2.get(gqw * 4 + gsw * 2);
     cudaEvent_t ev[2];
     for (auto& x : ev) CUDA_CHECK(cudaEventCreateWithFlags(&x, cudaEventDisableTiming));
     bool rec[2] = {false, false};
+    // the INT8 checkpoints store the codes offset-binary (u = w + 128, compressed-tensors): the staging copy
+    // converts them (word-wise XOR 0x80) to the two's-complement domain main's tile_w8 tiling serves
+    auto copy_codes = [&](void* dst, const void* src, size_t bytes) {
+        if (!int8) { memcpy(dst, src, bytes); return; }
+        const uint64_t* s = (const uint64_t*)src;
+        uint64_t* d = (uint64_t*)dst;
+        for (size_t j = 0, e = bytes / 8; j < e; j++) d[j] = s[j] ^ 0x8080808080808080ull;
+    };
     auto gather = [&](int k, char* o) {  // one group's rows into its staging record
         int32_t* hgq = (int32_t*)o;
         uint16_t* hgs = (uint16_t*)(hgq + gqw);
         int32_t* hdq = (int32_t*)(hgs + gsw);
         uint16_t* hds = (uint16_t*)(hdq + dqw);
         const int e = k / NGRP, g = k % NGRP, sh = e == NE, ee = sh ? 0 : e;
-        const char* gq = q[sh][0]->data + (size_t)ee * 2 * INTER * (H / 8) * 4;
+        const char* gq = q[sh][0]->data + (size_t)ee * 2 * INTER * (H / pack) * 4;
         const char* gs = q[sh][1]->data + (size_t)ee * 2 * INTER * (H / 128) * 2;
-        for (int half = 0; half < 2; half++)  // gate rows, then up rows
+        for (int half = 0; half < 2; half++) {
+            const bool separate = int8 && sh && half;
+            const char* gsrc = separate ? upq->data : gq;
+            const char* ssrc = separate ? ups->data : gs;
+            const int row0 = (int8 && sh ? 0 : half * INTER) + g * GRP;
             for (int i = 0; i < GRP; i++) {
-                const int row = half * INTER + g * GRP + i;
-                memcpy(&hgq[(size_t)(half * GRP + i) * (H / 8)], gq + (size_t)row * (H / 8) * 4, H / 2);
-                memcpy(&hgs[(size_t)(half * GRP + i) * (H / 128)], gs + (size_t)row * (H / 128) * 2, H / 128 * 2);
+                const int row = row0 + i;
+                const int dest = int8 ? (i / 8) * 16 + half * 8 + i % 8 : half * GRP + i;
+                copy_codes(&hgq[(size_t)dest * (H / pack)], gsrc + (size_t)row * (H / pack) * 4, (size_t)(H / pack) * 4);
+                memcpy(&hgs[(size_t)dest * (H / 128)], ssrc + (size_t)row * (H / 128) * 2, (size_t)(H / 128) * 2);
             }
-        const char* dq = q[sh][2]->data + (size_t)ee * H * (INTER / 8) * 4;
+        }
+        const char* dq = q[sh][2]->data + (size_t)ee * H * (INTER / pack) * 4;
         const char* ds = q[sh][3]->data + (size_t)ee * H * (INTER / 128) * 2;
         for (int row = 0; row < H; row++) {
-            memcpy(&hdq[(size_t)row * (GRP / 8)], dq + ((size_t)row * (INTER / 8) + g * (GRP / 8)) * 4, GRP / 2);
+            copy_codes(&hdq[(size_t)row * (GRP / pack)], dq + ((size_t)row * (INTER / pack) + g * (GRP / pack)) * 4, (size_t)(GRP / pack) * 4);
             hds[row] = *(const uint16_t*)(ds + ((size_t)row * (INTER / 128) + g) * 2);
         }
 #ifdef QE_Q35
@@ -2518,7 +2636,8 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
         std::vector<char> dt_cold;
         for (int b = 0; b < n; b++) {
             const int k = kv[j0 + b];
-            char* dst = gm[k] < L.ndev ? L.groups + (size_t)gm[k] * GRP_BYTES
+            const bool host_group = gm[k] >= L.ndev && !pdst && L.hgroups_h;  // (INT8 records are repacked on the card:
+            char* dst = gm[k] < L.ndev ? L.groups + (size_t)gm[k] * GRP_BYTES  // the host copy is written back after)
                         : pdst        ? pdst + (size_t)b * GRP_BYTES     // (the probe: a few cold groups of a reused file)
                         : dt_write    ? dt_wbd_ + (size_t)b * GRP_BYTES  // (the write bounce: CH <= 64 groups)
                                       : L.hgroups + (size_t)(gm[k] - L.ndev) * GRP_BYTES;
@@ -2527,6 +2646,11 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
             uint16_t* dgs = (uint16_t*)(dgq + gqw);
             int32_t* ddq = (int32_t*)(dgs + gsw);
             uint16_t* dds = (uint16_t*)(ddq + dqw);
+            if (int8) {  // the staging rows (already GLU-interleaved, codes in two's complement) through main's tiling
+                tile_w8((const int8_t*)dgq, (const bf16*)dgs, 2 * GRP, H, (uint4*)dst, (bf16*)(dst + ExpertLayout<8>::gs), st_);
+                tile_w8((const int8_t*)ddq, (const bf16*)dds, H, GRP, (uint4*)(dst + ExpertLayout<8>::dq), (bf16*)(dst + ExpertLayout<8>::ds), st_);
+                if (host_group) CUDA_CHECK(cudaMemcpyAsync(L.hgroups_h + (size_t)(gm[k] - L.ndev) * GRP_BYTES, dst, GRP_BYTES, cudaMemcpyDeviceToHost, st_));
+            } else {
             glu_interleave_rows(dgq, (const bf16*)dgs, 2 * GRP, H, (int32_t*)tmp, (bf16*)(tmp + gqw * 4), st_);
             repack_w4((const int32_t*)tmp, (const bf16*)(tmp + gqw * 4), 2 * GRP, H, (uint4*)dst, (bf16*)(dst + GG_Q), st_);
             repack_w4(ddq, (const bf16*)dds, H, GRP, (uint4*)(dst + GG_Q + GG_S), (bf16*)(dst + GG_Q + GG_S + GD_Q), st_);
@@ -2544,6 +2668,7 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
                 k_i6_hi<<<(unsigned)((H * GRP / 32 + 255) / 256), 256, 0, st_>>>(dgh + ghw, H, GRP, (uint2*)(dst + GRP_BYTES4 + GG_H));
             }
 #endif
+        }
         }
         CUDA_CHECK(cudaEventRecord(ev[bi], st_));
         rec[bi] = true;
@@ -2574,6 +2699,10 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     CUDA_CHECK(cudaStreamSynchronize(st_));
     for (auto& x : ev) CUDA_CHECK(cudaEventDestroy(x));
     g_s1.release();
+    if (int8) {
+        g_s3.release();
+        fprintf(stderr, "[flash] GPU%d %s native W8 experts: %d device + %d host groups, stride %zu; BF16 scales preserved\n", dev_, pre.c_str(), nl, nh, GRP_BYTES);
+    }
     g_s2.release();
 }
 
@@ -4962,6 +5091,9 @@ void Worker::load_deferred_groups() {
         load_groups(*d.st, L_[d.li], d.pre, isc[d.li]);
         g_load_drop.done(d.st, d.pre);  // (load_groups read the mapping synchronously)
     }
+    g_s1.release();
+    g_s2.release();
+    g_s3.release();
     ec_defer_l_.clear();
     g_hs.release();
     // (the budget above kept the ring's bytes free: it fits unless the estimate was off; then smaller, never an abort)
@@ -6652,6 +6784,11 @@ __global__ void k_gsum(const uint32_t* __restrict__ g, unsigned long long* __res
     for (int o = 128; o > 0; o >>= 1) { if ((int)threadIdx.x < o) sh[threadIdx.x] += sh[threadIdx.x + o]; __syncthreads(); }
     if (threadIdx.x == 0) out[blockIdx.x] = sh[0];
 }
+// the same digest for a checkpoint whose groups are not the INT4 stride (W8: 998,400 B): same math, runtime stride
+__global__ void k_gsum_w8(const uint32_t* __restrict__ g, unsigned long long* __restrict__ out, size_t group_bytes) {
+    const uint32_t* p = g + (size_t)blockIdx.x * (group_bytes / 4);
+    unsigned long long s = 0;
+    for (size_t i = threadIdx.x; i < group_bytes / 4; i += blockDim.x) s += (unsigned long long)p[i] * (1 + (i & 255));
 static unsigned long long gmix(unsigned long long h, unsigned long long id) {
     unsigned long long x = h ^ (id * 0x9E3779B97F4A7C15ull);
     x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 29;
@@ -6693,7 +6830,10 @@ void Worker::gsum(int nw, unsigned long long* experts, unsigned long long* other
         if (maxdev) {
             unsigned long long* d;
             CUDA_CHECK(cudaMalloc(&d, (size_t)maxdev * 8));
-            k_gsum<<<maxdev, 256, 0, st_>>>(reinterpret_cast<const uint32_t*>(L.groups), d);
+            if (GRP_BYTES != GRP_BYTES)
+                k_gsum_w8<<<maxdev, 256, 0, st_>>>(reinterpret_cast<const uint32_t*>(L.groups), d, GRP_BYTES);
+            else
+                k_gsum<<<maxdev, 256, 0, st_>>>(reinterpret_cast<const uint32_t*>(L.groups), d);
             CUDA_CHECK(cudaMemcpyAsync(dsum.data(), d, (size_t)maxdev * 8, cudaMemcpyDeviceToHost, st_));
             CUDA_CHECK(cudaStreamSynchronize(st_));
             CUDA_CHECK(cudaFree(d));
@@ -8545,6 +8685,10 @@ void Worker::moe(Layer& L, int m) {
         }
         k_jobs_pf<<<1, NE, 0, st_>>>(m, L.gmap, L.groups, pf_ && pfs_use_ && &L != &mtp_ ? stab(L) : ctab(L), L.ndev, gsel_, gw_, gsh_,
                                      pfjobs_, pftl_, pfwl_, njobs_, slot || win ? pfinv_ : nullptr);
+        auto peek = [&](const char* boundary) {
+            if (g_kchk) pf_peek(p_.stage, p_.rank, &L == &mtp_ ? LAYERS : (int)(&L - L_.data()), boundary);
+        };
+        peek("after k_jobs_pf");
         KCHK("k_jobs_pf");
         if (dt_) dt_gate(L, pfjobs_, (int)sizeof(PfJob), true, m);  // [disk-tier-r3] absent cold groups read before the MoE (r5: and the next layer's ahead)
         if (dt_) dt_xstage(L, m);  // [disk-tier-r5b] the touched host-backed groups copied into the staging ring, the jobs pointed there
@@ -8581,7 +8725,7 @@ void Worker::moe(Layer& L, int m) {
                 CUDA_CHECK(cudaMemcpyAsync((char*)xqsnap_ + (size_t)pfbn_ * H * 2, pftl_, (size_t)m * (TOPK + 1) * 4, cudaMemcpyDeviceToDevice, st_));
             }
             lend_use(pfact_, (size_t)m * (TOPK + 1) * NGRP * GRP * 2, "MoE activations (pfact_)");
-#ifdef QE_Q35
+#if defined(QE_Q35) || defined(QE_FLASH_WF)  // [int8] the WF dispatch exists in the Flash-Next build too
             auto gu_wf = [&]<int WF>() {  // [q35-nf4] NF4 routed experts + INT8 shared-expert records; [q35-int6] INT6 (WF 4); [q35-kf] kf (WF 5)
                 if (g128) k_moe_gu_q<128, 1, false, kGuL128, WF><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
                 else if (gu_wt2) k_moe_gu_q<64, 2, false, kGuL128, WF><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
@@ -8603,7 +8747,8 @@ void Worker::moe(Layer& L, int m) {
 #endif
                 const size_t rows = pfact_bytes_ / (GRP * 2);
                 CUDA_CHECK(cudaMemcpyAsync(actsnap_, pfact_, pfact_bytes_, cudaMemcpyDeviceToDevice, st_));
-                k_moe_gu_q<64, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
+                if (L.wf == 1) k_moe_gu_q<64, 1, false, kGuL128, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
+                else k_moe_gu_q<64, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
                 k_cmp_rows<<<(unsigned)rows, 64, 0, st_>>>(reinterpret_cast<const unsigned*>(pfact_), reinterpret_cast<const unsigned*>(actsnap_), (int)rows, GRP / 2, xqrec_, li_dbg, 2);
             }
             if (xqchk && xqsnap_) {
@@ -8611,15 +8756,15 @@ void Worker::moe(Layer& L, int m) {
                 k_cmp_rows<<<1, 256, 0, st_>>>(reinterpret_cast<const unsigned*>(pftl_), reinterpret_cast<const unsigned*>((char*)xqsnap_ + (size_t)pfbn_ * H * 2), 1, m * (TOPK + 1), xqrec_, li_dbg, 1);
             }
         }
+        peek("after k_moe_gu_pf");
         KCHK("k_moe_gu_pf");
         if (slot || win) {
             // W4A8 down (prefill-r3): the act rows quantized in place, then s8 MMA (user decision: kernel -15 %)
             if (win) {
                 k_slot_cuts<<<1, NE, 0, st_>>>(m, gsel_, (int)srows, nwin, slcut_);
-                static bool said = false;
-                if (!said && p_.rank == 0) {
-                    said = true;
-                    fprintf(stderr, "[flash] MoE down in slot windows: %d rows x 11 slots over %zu slot rows (<= %d windows; reproducible, "
+                peek("after k_slot_cuts");
+                if (p_.rank == 0) {
+                    [[maybe_unused]] static const int said = fprintf(stderr, "[flash] MoE down in slot windows: %d rows x 11 slots over %zu slot rows (<= %d windows; reproducible, "
                                     "but a row's sum then depends on its batch: not batch-invariant)\n", m, srows, nwin);
                 }
             }
@@ -8639,6 +8784,7 @@ void Worker::moe(Layer& L, int m) {
                 }
                 const int nact = m * (TOPK + 1) * maxloc_;  // bound of the act rows of this part
                 k_act_to_q<<<(nact * 8 + 255) / 256, 256, 0, st_>>>(pfact_, nact);
+                peek("after k_act_to_q");
             }
             static const int dtt = env_int("FLASH_MOE_DQT", 2);
             // [qfn-moe-ncu] half2 slot stores + 3 blocks per SM (168 registers; ncu: 16 % occupancy, long-scoreboard and
@@ -8651,34 +8797,36 @@ void Worker::moe(Layer& L, int m) {
 #else
             static const bool dn2 = env_int("FLASH_MOE_DN2", 0) != 0;
 #endif
-#ifdef QE_Q35
-            if (L.wf != 0) {  // [q35-nf4] down v2 only (the other W4A8 down kernels have no NF4 / kf / INT6 / INT8-record path)
-                static bool said = false;
-                if (!said && (dtt == 1 || !dpk || !dn2)) {
-                    said = true;
-                    fprintf(stderr, "[flash] %s checkpoint: FLASH_MOE_DQT / FLASH_MOE_DN_PK / FLASH_MOE_DN2 ignored (MoE down v2)\n", L.wf == 4 ? "INT6" : L.wf == 5 ? "kf" : "NF4");
+            if (slot_down_record(L.wf, [&]<int WF>() {
+                k_moe_dn_q2<2, WF><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+                peek("after k_moe_dn_q2 (record)");
+            })) {
+                if (dtt == 1 || !dpk || !dn2) {
+                    [[maybe_unused]] static const int said = fprintf(stderr,
+                        "[flash] %s checkpoint: FLASH_MOE_DQT / FLASH_MOE_DN_PK / FLASH_MOE_DN2 ignored (MoE down v2)\n",
+                        slot_down_label(L.wf, g_int8()));
                 }
-                if (L.wf == 4) k_moe_dn_q2<2, 4><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-                else if (L.wf == 5) k_moe_dn_q2<2, 5><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);  // [q35-kf]
-                else k_moe_dn_q2<2, 1><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-            } else
-#endif
-            if (dtt == 1 && dpk) k_moe_dn_q<1><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-            else if (dtt == 1) k_moe_dn_q<1, false><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-            else if (dpk && dn2) k_moe_dn_q2<2><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-            else if (dpk) k_moe_dn_q<2, true, 3><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-            else k_moe_dn_q<2, false><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+            } else {
+                if (dtt == 1 && dpk) k_moe_dn_q<1><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+                else if (dtt == 1) k_moe_dn_q<1, false><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+                else if (dpk && dn2) k_moe_dn_q2<2><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+                else if (dpk) k_moe_dn_q<2, true, 3><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+                else k_moe_dn_q<2, false><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+                peek(dtt != 1 && dpk && dn2 ? "after k_moe_dn_q2" : "after k_moe_dn_q");
+            }
             if (w1) k_moe_sum_w<<<m, H / 8, 0, st_>>>(sb, slcut_, nwin, pfinv_, m * TOPK, L.gmap, part_);
             else k_moe_sum<<<m, H / 8, 0, st_>>>(sb, pfinv_, m * TOPK, L.gmap, part_);
+            peek(w1 ? "after k_moe_sum_w" : "after k_moe_sum");
             }
         } else {
-#ifdef QE_Q35
+#if defined(QE_Q35) || defined(QE_FLASH_WF)  // [int8] the WF dispatch exists in the Flash-Next build too
             if (L.wf == 1) k_moe_dn_pf<2, 1><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pftl_, pfact_, part_, detpart_);
             else if (L.wf == 4) k_moe_dn_pf<2, 4><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pftl_, pfact_, part_, detpart_);
             else if (L.wf == 5) k_moe_dn_pf<2, 5><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pftl_, pfact_, part_, detpart_);  // [q35-kf]
             else
 #endif
             k_moe_dn_pf<2><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pftl_, pfact_, part_, detpart_);
+            peek("after k_moe_dn_pf");
         }
         KCHK("k_moe_dn_pf");
         if (detpart_) k_fx_to_f<<<256, 256, 0, st_>>>(detpart_, part_, (size_t)m * H);
@@ -8752,7 +8900,7 @@ void Worker::moe(Layer& L, int m) {
     static const bool jobchk_d = env_int("FLASH_JOBCHK", 0);
     if (jobchk_d) { if (!jobchk_) { CUDA_CHECK(cudaHostAlloc((void**)&jobchk_, 32, cudaHostAllocMapped)); memset(jobchk_, 0, 32); }
                     k_jobchk<<<1, 1, 0, st_>>>(njobs_, maxj, maxjob_, 2, m, jobchk_); }
-#ifdef QE_Q35
+#if defined(QE_Q35) || defined(QE_FLASH_WF)  // [int8] the WF dispatch exists in the Flash-Next build too
     // [q35-nf4] NF4 routed experts + INT8 shared-expert records (WF 1 kernels); [q35-int6] INT6 groups (WF 4); [q35-kf] kf (WF 5)
     if (L.wf != 0 && jobchk_d) k_jobtail<<<1, 1, 0, st_>>>(jobs_, njobs_, m, L.wf, jobchk_);  // [q35-kf-rev L1]
     auto moe_wf = [&]<int WF>() {
@@ -8819,8 +8967,7 @@ void Worker::ple(Layer& L, int pos, int m, const bf16* rows) {
     flush_y(m);
     float* key = gates_;
     float* val = proj_;
-#ifdef QE_Q35
-    if (L.ple_key8.q) {  // [q35-nf4] INT8 key / value
+    if (ple_route(L.ple_key8, pf_) == PleRoute::W8) {  // [q35-nf4] [qfn-ple-w8] INT8 key / value, by the loaded weight
         if (pf_) {
             rows8(L.ple_key8, pler_, H, key, RW, m, st_);
             rows8(L.ple_val8, pler_, H, val, H, m, st_);
@@ -8828,9 +8975,7 @@ void Worker::ple(Layer& L, int pos, int m, const bf16* rows) {
             gemv_w8(L.ple_key8, pler_, H, key, RW, m, st_);
             gemv_w8(L.ple_val8, pler_, H, val, H, m, st_);
         }
-    } else
-#endif
-    if (pf_) {
+    } else if (pf_) {
         gemm_w4(L.ple_key, pler_, H, key, RW, m, st_);
         gemm_w4(L.ple_val, pler_, H, val, H, m, st_);
     } else {
@@ -9922,7 +10067,7 @@ Xchg Worker::xchg_outbox(int e, const Xchg& x, int par, size_t per) const {
     Xchg o = x;
     const ptrdiff_t slot = (ptrdiff_t)((size_t)par * p_.ngpu + p_.rank) * XROWS * per;
     float* const ob = e == 0 ? xout_ : e == 1 ? xoutc_ + (size_t)par * p_.ngpu * XROWS * xper(p_) : xouti_;
-    for (int g = 0; g < 4; g++) {
+    for (int g = 0; g < p_.ngpu; g++) {
         o.recv[g] = (float*)((uintptr_t)(ob + (size_t)g * XROWS * xper(p_)) - (uintptr_t)(slot * 4));
         o.flags[g] = xdummy_;
     }
@@ -11013,6 +11158,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
             if (dfl_ || cpt_cap_) dfl_tap(li, mc, off, n);  // [q35-dflash-build]
             if (L.full) qsa(L, li, 0, mc);
             else gdn(L, li, 0, mc);
+            if (g_kchk) pf_peek(p_.stage, p_.rank, li, L.full ? "after qsa" : "after gdn");
             hc_write(mc);
             flush_y(mc);
         }
@@ -11021,6 +11167,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
         posd_ = posd0;
         curpos_ = posd_;
         hc_read(L.hcm, n, true);
+        if (g_kchk) pf_peek(p_.stage, p_.rank, li, "before moe");
         moe(L, n);
         if (p_.ngpu == 1) {  // 1-rank pipeline stage: no all-reduce, the update reads the partial (roles swapped back below)
             std::swap(y_, part_);
@@ -11031,11 +11178,13 @@ void Worker::trunk_batch(int n, unsigned selmask) {
                               ll && mc <= kMaxBatchRows ? ll_idx_++ : -1);
             }
         }
+        if (g_kchk) pf_peek(p_.stage, p_.rank, li, "after batch AR");
         KCHK("AR batch");
         ypend_ = true;
         flush_y(n);
         if (p_.ngpu == 1) std::swap(y_, part_);
         steer(li, n, nullptr, st_, R_, nullptr, nullptr);
+        if (g_kchk) pf_peek(p_.stage, p_.rank, li, "layer end");
     }
     if (!p_.last()) return;  // pipeline stage before the last: Rb holds the rows for the next stage
     R_ = Rb + (size_t)(n - 1) * RW;  // only the last row needs the head
@@ -12013,17 +12162,25 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
     tp_stamp();  // [q4cp-smres] (a TP prefill batch counts as TP work)
     qe_wd_crumb(wdid_, dev_, "prefill batch (pos, rows)", pos, n);
     CUDA_CHECK(cudaSetDevice(dev_));
+    auto peek = [&](const char* boundary) {
+        if (g_kchk) pf_peek(p_.stage, p_.rank, -1, boundary);
+    };
+    peek("prefill_batch entry");
     PfCachePref pcp(dev_, p_.pp() || card_workers_ > 1);
     CHECK(n >= 1 && n <= pfbn_, "flash prefill_batch n=%d", n);
     ht_fin_ = 0;  // (FLASH_HOSTT: the next step's GPU-idle phase would span this prefill: no sample, qfn_redund review L5)
     CHECK(pos + n <= max_ctx_, "flash: context %d > %d", pos + n, max_ctx_);
-    bt_want_ = n > pfbn_base_ || lend_take(n);
+    const bool staged = pfs_ring_ && n >= pfs_min_rows() && (n + PFM - 1) / PFM > 1 && (!dt_ || dt_stage_on());
+    pfs_now_ = staged;  // (before bt_want_: the staged predicate picks the borrow policy; recomputed below, same value)
+    bt_want_ = prefill_borrow_tails(n, pfbn_base_, staged, pfs_ext_lent_) || lend_take(n);
     al_want_ = n > pfbn_mid_;
     CHECK(!bt_want_ || ec_on_ || !ec_n_, "flash: big batch without the expert cache");
     CHECK(!al_want_ || al_room(pos + ctx_off_ + n), "flash: batch of %d rows on the KV tails at context %lld (pf_batch())", n, (long long)(pos + ctx_off_ + n));
     static const bool pft_host = env_int("FLASH_PFT_HOST", 0);  // debug: host phases
     const double th0 = pft_host ? now_s() : 0.0;
+    peek("before ec_tick");
     ec_tick(pos + n, 1);
+    peek("after ec_tick");
     const double th1 = pft_host ? now_s() : 0.0;
     bt_want_ = al_want_ = false;  // (the next tick gives the tails back to the cache unless it is another big batch)
     // cold groups staged by the copy engine for batches of >= FLASH_PF_STAGE_MIN rows (default kPfStageMin; short ones
@@ -12085,7 +12242,9 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
     const double th2 = pft_host ? now_s() : 0.0;
     // pipeline stage: the previous stage's rows into the batch R (after ec_tick gave the big-batch tails back), this
     // stage's rows out of it after the launch; both on the stream, outside the graph
+    peek("before pp_in_rows");
     if (!pp_hov_) pp_in_rows(pfb_.R, n);
+    peek("after pp_in_rows");
     gprio_rows_ = n;  // (graph node priorities for big batches only, inst_graph)
     // the PLE rows outside the graph ([qfn-pf-bgap]): from the caller's pinned rows or this worker's staging buffer
     if (layer_here(PLE_LAYER)) CUDA_CHECK(cudaMemcpyAsync(pler_, ple_src, (size_t)n * H * 2, cudaMemcpyHostToDevice, st_));
@@ -12099,13 +12258,16 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
         CUDA_CHECK(cudaMemcpyAsync(stepc_, cpdh_ + 4, 4, cudaMemcpyHostToDevice, st_));
         cp_set_ = false;
     }
+    peek("before run_cached");
     run_cached(pbgraphs_, key, [&] {
         CUDA_CHECK(cudaMemcpyAsync(cposd_, cposh_, (size_t)2 * nch * 4, cudaMemcpyHostToDevice, st_));
         CUDA_CHECK(cudaMemcpyAsync(toks_, pfh_tok_, (size_t)n * 4, cudaMemcpyHostToDevice, st_));
         if (mtpb_) CUDA_CHECK(cudaMemcpyAsync(mtok_, pfh_mt_, (size_t)n * 4, cudaMemcpyHostToDevice, st_));
         bt_clear_y(n);
         comm_begin_unit(ctr_, st_);
+        peek("before trunk_batch");
         trunk_batch(n, sel);
+        peek("after trunk_batch");
         if (cp_peer_) {  // join the pushes
             CUDA_CHECK(cudaEventRecord(cpjn_, cpst_));
             CUDA_CHECK(cudaStreamWaitEvent(st_, cpjn_, 0));
@@ -12113,7 +12275,9 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
         CUDA_CHECK(cudaMemcpyAsync(pfh_out_, otok_, 4, cudaMemcpyDeviceToHost, st_));
         if (mtpb_) CUDA_CHECK(cudaMemcpyAsync(pfh_out_ + 1, motok_, 4, cudaMemcpyDeviceToHost, st_));
     });
+    peek("after run_cached / before pp_out_rows");
     if (!pp_hov_) pp_out_rows(pfb_.R, n);
+    peek("after pp_out_rows");
     pp_hov_ = false;
     pp_hin_ = nullptr;
     pp_hout_ = nullptr;
@@ -12121,6 +12285,7 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
     pp_skip_out_ = false;
     const double th3 = pft_host ? now_s() : 0.0;
     CUDA_CHECK(cudaStreamSynchronize(st_));
+    peek("after prefill stream sync");
     CUDA_CHECK(cudaGetLastError());
     if (pft_host) {
         const double te = now_s();
@@ -12391,7 +12556,8 @@ void Worker::prefill_multi(const PfSeg* sg, int nseg, const int* tokens, const b
         }
     }
     const int nend = (int)pf_end_.size();
-    bt_want_ = n > pfbn_base_ || lend_take(n);
+    pfs_now_ = pfs_ring_ && n >= pfs_min_rows() && pf_nch_ > 1 && (!dt_ || dt_stage_on());
+    bt_want_ = prefill_borrow_tails(n, pfbn_base_, pfs_now_, pfs_ext_lent_) || lend_take(n);  // (staged predicate before the borrow policy; recomputed after the tick, as before)
     al_want_ = n > pfbn_mid_;
     CHECK(!bt_want_ || ec_on_ || !ec_n_, "flash: big batch without the expert cache");
     CHECK(!al_want_ || al_room(ctx_abs), "flash: multi batch of %d rows on the KV tails at context %lld (pf_batch())", n, (long long)ctx_abs);
@@ -12480,7 +12646,7 @@ void Worker::prefill_multi(const PfSeg* sg, int nseg, const int* tokens, const b
 void Worker::prefill_batch_mtp(const int* mtp_toks, int pos, int n, int* draft) {
     CUDA_CHECK(cudaSetDevice(dev_));
     CHECK(has_mtp_ && n >= 1 && n <= pfbn_, "flash prefill_batch_mtp n=%d", n);
-    bt_want_ = n > pfbn_base_ || lend_take(n);
+    bt_want_ = prefill_borrow_tails(n, pfbn_base_, false, pfs_ext_lent_) || lend_take(n);
     al_want_ = n > pfbn_mid_;
     CHECK(!al_want_ || al_room(pos + ctx_off_ + n), "flash: MTP batch of %d rows on the KV tails at context %lld", n, (long long)(pos + ctx_off_ + n));
     ec_tick(pos + n, 1);

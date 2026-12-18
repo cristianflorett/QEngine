@@ -36,6 +36,7 @@
 #include "../safetensors.h"
 #include "graph_oom.h"
 #include <sys/stat.h>
+#include "checkpoint.h"  // WeightFormat / Checkpoint facade (INT4 / INT8 checkpoints)
 
 // [q35-mtpft] tuned MTP weights over the checkpoint's (same tensor names, BF16; tools/q35_mtp_train.py): opened last
 // with shadow on. FLASH_MTP_FT=<file>; default <model>/mtp_ft.safetensors when the file exists; FLASH_MTP_FT=0: off
@@ -402,12 +403,11 @@ constexpr size_t GRP_BYTES4 = GG_Q + GG_S + GD_Q + GD_S;
 constexpr size_t GG_H = GG_Q / 2, GD_H = GD_Q / 2;
 constexpr size_t I6_GH_OFF = GRP_BYTES4;             // gate_up high bits: from the group start (= MoeJob::gq)
 constexpr size_t I6_DH_OFF = GD_Q + GD_S + GG_H;     // down high bits: from MoeJob::dq (= start + GG_Q + GG_S)
-#ifdef QE_Q35
-// [q35-int6] the group size is the checkpoint's (QE_Q35 only; the Flash-Next build keeps the constexpr): INT4 / NF4
-// groups GRP_BYTES4, INT6 groups (checkpoint format "int6", tools/q35_int6_build.py) = the INT4 group bytes (low nibbles,
-// same layout and offsets) + the high-bit planes of gate_up (GG_H) and down (GD_H) behind them. One size per process,
-// set once from the checkpoint before anything is sized (ckpt_format_init); device code reads c_grp_bytes (set per card
-// by set_grp_bytes_dev before the first group is loaded or viewed)
+// [q35-int6] the group size is the checkpoint's: INT4 / NF4 groups GRP_BYTES4, INT6 groups (QE_Q35, checkpoint format
+// "int6", tools/q35_int6_build.py) = the INT4 bytes + the high-bit planes of gate_up (GG_H) and down (GD_H); INT8
+// checkpoints (tools/quant_int8.py) carry 998,400 B groups (ExpertLayout<8>). One size per process, set once from the
+// checkpoint before anything is sized (ckpt_format_init); device code reads c_grp_bytes (set per card by
+// set_grp_bytes_dev before the first group is loaded or viewed)
 constexpr size_t GRP_BYTES6 = GRP_BYTES4 + GG_H + GD_H;
 inline size_t g_grp_bytes = GRP_BYTES4;
 // [q35-int6-rev L4] c_grp_bytes is per translation unit (no RDC) and only flash.cu's copy is set (set_grp_bytes_dev), so
@@ -422,14 +422,31 @@ static __constant__ size_t c_grp_bytes = GRP_BYTES4;
 #else
 #define GRP_BYTES (g_grp_bytes)
 #endif
-#else
-constexpr size_t GRP_BYTES = GG_Q + GG_S + GD_Q + GD_S;
+template<int Bits> struct ExpertLayout {
+    static_assert(Bits == 4 || Bits == 8);
+    static constexpr size_t gate_q = (size_t)2 * GRP * H * Bits / 8;
+    static constexpr size_t gate_s = GG_S;
+    static constexpr size_t down_q = (size_t)H * GRP * Bits / 8;
+    static constexpr size_t down_s = GD_S;
+    static constexpr size_t gs = gate_q;
+    static constexpr size_t dq = gs + gate_s;
+    static constexpr size_t ds = dq + down_q;
+    static constexpr size_t bytes = ds + down_s;
+};
+#ifndef QE_Q35  // the Flash-Next dims this engine serves (H 2560, GRP 128); the Qwen4 build sizes its own groups
+static_assert(ExpertLayout<4>::bytes == GRP_BYTES4);
+static_assert(ExpertLayout<8>::bytes == 998400);
 #endif
+// the expert group size a checkpoint's weight format carries (planning arithmetic; not device code)
+inline double weight_group_bytes(WeightFormat f) { return f == WeightFormat::Int8 ? (double)ExpertLayout<8>::bytes : (double)ExpertLayout<4>::bytes; }
+// the 128-wide expert group size of an opened checkpoint format: the host RAM plan and the pipeline planner size
+// the experts with it (INT8 groups are 998,400 B, not the INT4 506,880 B)
+inline size_t group_bytes(WeightFormat format) { return format == WeightFormat::Int8 ? ExpertLayout<8>::bytes : ExpertLayout<4>::bytes; }
 constexpr int MAXJOB = 896;              // job lists: at least this (3 cards: >= the groups of any card, 2565 x 0.34 + margin);
                                          // a card with more local groups (2 cards: ~1283) sizes them by plan_groups
 constexpr int PF_SHJ = 64;               // prefill: rows per shared-expert job (the shared expert sees every row)
 constexpr int MAXJOB_PF = 3072;  // prefill jobs: (expert, 64-row chunk, local group) <= 896 + 2 x rows x 11 / 64 (4096 rows)
-struct MoeJob {            // device descriptor of one local expert group
+struct MoeJob {            // device descriptor of one local expert group (scales: __half for INT4, bf16 for W8)
     const uint4* gq; const __half* gs;
     const uint4* dq; const __half* ds;
 };
@@ -457,6 +474,7 @@ __device__ __forceinline__ const char* grp_ptr(const char* groups, int li, int n
     return reinterpret_cast<const char*>(p & ~(uintptr_t)1);
 }
 #endif
+
 // [q35-nf4] checkpoint format "nf4" (Qwen4 build only, tools/q35_nf4_build.py): routed experts NF4 (same group bytes,
 // kernels WF 1, gemv_h16.cuh xh_dequant_nf4) and the shared expert INT8 g128 from its BF16 tensors at load. An INT8
 // shared-expert group is one record of SH8_BYTES in the W8 layout (gate_up 256 GLU-interleaved rows x H, then down
@@ -501,6 +519,14 @@ __device__ __forceinline__ MoeJob grp_job(const char* groups, int li, int ndev, 
     (void)gmap; (void)shg;
 #endif
     const char* b = grp_ptr(groups, li, ndev, ct, coldcnt);
+    if (GRP_BYTES == ExpertLayout<8>::bytes) {  // INT8 checkpoint: W8 layout, bf16 scales; bit 0 tags the group for
+        // the WF 1 record path (job_s8, gemv_h16.cuh), as an INT8 shared-expert record does
+        jb.gq = reinterpret_cast<const uint4*>(reinterpret_cast<uintptr_t>(b) | 1);
+        jb.gs = reinterpret_cast<const __half*>(b + ExpertLayout<8>::gs);
+        jb.dq = reinterpret_cast<const uint4*>(b + ExpertLayout<8>::dq);
+        jb.ds = reinterpret_cast<const __half*>(b + ExpertLayout<8>::ds);
+        return jb;
+    }
     jb.gq = reinterpret_cast<const uint4*>(b);
     jb.gs = reinterpret_cast<const __half*>(b + GG_Q);
     jb.dq = reinterpret_cast<const uint4*>(b + GG_Q + GG_S);
@@ -547,6 +573,7 @@ struct Layer {
     W8 router8;            // the same INT8 g128 (default: KL at the BF16 floor)
     char* groups = nullptr;   // local expert groups, stride GRP_BYTES (device: indices < ndev)
     char* hgroups = nullptr;  // cold groups in mapped pinned host memory (indices >= ndev): the full host copy
+    W8 ple_key8, ple_val8;    // PLE key / value INT8 g128 (INT8 checkpoints; the Qwen4 NF4 route loads them too)
     char* hgroups_h = nullptr;  // the same, host address
     // shared expert views (mode A stage, Worker::set_views): the cold groups have no own host copy; csrc[j] is cold
     // group j's address for the kernels (host-mapped, or a peer card's VRAM), csrc_h[j] the copy source (the same under
@@ -558,6 +585,7 @@ struct Layer {
     std::vector<int> cexp;    // expert of every cold group
     std::vector<int> cgk;     // [disk-tier-r3] group index k (expert x NGRP + group) of every cold group
     int* gmap = nullptr;      // device [513][5]: local group index or -1 (QE_Q35: + the INT8 shared-expert record pointers, kGmapBytes)
+    int wf = 0;               // expert group format of the layer: 0 INT4, 1 INT8 / NF4 (W8 records), 4 INT6, 5 kf
 #ifdef QE_Q35
     int wf = 0;               // [q35-nf4] expert group format of the layer: 0 INT4, 1 NF4 routed, 4 INT6 routed ([q35-int6]),
                               // 5 kf routed ([q35-kf]) (+ INT8 shared records)
@@ -640,13 +668,25 @@ inline bool ckpt_int6(const SafeTensors& st) { return st.has("model.language_mod
 // an INT8 checkpoint (tools/quant_int8.py): the expert groups are int8 g128, 998,400 B per 128-wide group
 // (ExpertLayout<8>) instead of the INT4 506,880 B; the body probe ckpt_int8 lives in checkpoint.h, next to the
 // width discriminator the scan route applies to the same tensors
+inline bool& g_int8() { static bool b = false; return b; }
 inline void ckpt_format_init(const SafeTensors& st) {
+    g_int8() = ckpt_int8(st);
 #ifdef QE_Q35
     g_grp_bytes = ckpt_int6(st) ? GRP_BYTES6 : GRP_BYTES4;
 #else
-    (void)st;
+    g_grp_bytes = g_int8() ? ExpertLayout<8>::bytes : GRP_BYTES4;
 #endif
 }
+// [qfn-ple-w8] the PLE key / value launcher route (Worker::ple, Worker::ple_b): picked by the loaded weights,
+// never by a build flag. An INT8 checkpoint (ckpt_int8) loads the PLE projections into ple_key8 / ple_val8 only
+// (load_layer): the W4 pair stays the default W4 (q null, n = k = 0). The guard that was here as #ifdef QE_Q35
+// compiled the W8 branch out of the qflash / flash_run targets (QE_Q35 is only on the *_q35 targets), so those
+// runtimes dispatched the INT8 checkpoint to the empty W4: gemm_w4 launches rb = (n + 31) / 32 = 0 blocks
+// (gemm.cu gemm_cfg) and gemv_w4h tiles = n / 16 = 0 (gemv.cu): a zero-block grid is cudaErrorInvalidValue,
+// caught by the next PCHK (the "after ple" of the TP6 micro-window). Same fix as 820eef9 on vision/pptp-int8-v2.
+// The sentinel tests/flash_ple_route_unit.cu pins this table and the ngpu = 6 plan on the CPU.
+enum class PleRoute { W8, W4Gemm, W4Gemv };  // W8: rows8 (m > 8) / gemv_w8; W4Gemm: prefill gemm_w4; W4Gemv: gemv_w4h
+inline PleRoute ple_route(const W8& key8, bool pf) { return key8.q ? PleRoute::W8 : (pf ? PleRoute::W4Gemm : PleRoute::W4Gemv); }
 constexpr int NGRAM_Q8_ROW = PLE_DIM + 2;  // INT8 n-gram row: 160 int8, then the fp16 scale (x = q * scale); the
                                            // largest quantized row, so also the staging slot size
 struct HostTables {        // shared by the workers (host memory)
@@ -874,6 +914,14 @@ public:
     // rows of a prefill batch whose buffers never take memory from the expert cache (the rest of pf_batch() is
     // borrowed from it for the batch, prefill-r3)
     int pf_batch_base() const { return pfbn_base_; }
+    // a prefill batch takes the expert cache's lent tails (bt_want_, reclaimed by the following ec_tick): rows past
+    // the base buffer always do; an INT8 batch staged by the copy engine also does while the ring extension lives in
+    // cache slots, so the staging gets the whole ring (pfs_full_) instead of running capped through pfs_cap0_.
+    // (the INT8 test reads main's process-global format, g_int8(): ckpt_format_init set it from the opened body;
+    // the served line's per-worker WeightFormat parameter was replaced by main's design, the policy is ours)
+    static bool prefill_borrow_tails(int n, int base, bool staged, bool extension_lent) {
+        return n > base || (g_int8() && staged && extension_lent);
+    }
     // rows of the next prefill batch with r rows left and batches of up to B rows: nominal B - PFM (a tail of <= PFM
     // rows joins the last one); with big batches (B > pf_batch_base()) the last two are balanced when the plain split
     // would leave a tail of <= pf_batch_base() rows and both halves can be big: a small

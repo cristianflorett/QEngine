@@ -8,6 +8,8 @@
 //   - FLASH_MTP_FILE (lost with flash_main.cpp's reset and flash_capi.cpp's re-adoption): the override must be
 //     read in BOTH entry points, with the file-vs-directory validation (a directory is the FLASH_DFLASH_MODEL
 //     mistake: Docker mounts only the model dir; it must fall back to the recorded MTP pair with a WARNING).
+//   - StartGuard / qe_create_body (release the engine and its threads when a start fails): qe_create is C
+//     (ctypes) and must never throw; every leave path after the threads start runs through the guard.
 //   g++ -std=c++20 -O2 -DQE_SRC_DIR='"src"' tests/conformidade_guards_unit.cpp -o /tmp/cg && /tmp/cg
 #include <cstdio>
 #include <fstream>
@@ -54,6 +56,16 @@ int main() {
     must(capi, "is a directory", "flash_capi lost the file-vs-directory validation: a directory passed as the override "
          "dies inside the safetensors open instead of falling back to the recorded pair with a WARNING");
     must(mainf, "is a directory", "flash_run lost the file-vs-directory validation of the override");
+    // 3. StartGuard: the C boundary never throws; a failed start releases the engine and its threads
+    must(capi, "static void* qe_create_body(", "qe_create lost its body/wrapper split: an escaping throw crosses the "
+         "C boundary (the server calls it through ctypes) and takes the process down with it");
+    must(capi, "struct StartGuard", "a failed start strands the n-gram / pool / monitor threads and leaks the engine "
+         "again (the port of 4357c67 is gone: the :8000-stays-bound start that died)");
+    must(capi, "ng_guard.ok = true;", "the live engine never stands the guard down: at return the guard would tear "
+         "the serving engine down");
+    must(capi, "engine start failed", "the wrapper's net is gone: qe_create can no longer refuse cleanly");
+    must(capi, "ng_err = ex.what();", "the n-gram pinning thread's catch is gone: a throw there is std::terminate "
+         "again, and the failure is silent until the process is gone");
     if (fails) { fprintf(stderr, "CONFORMIDADE-GUARDS: FAIL (%d checks failed)\n", fails); return 1; }
     fprintf(stderr, "CONFORMIDADE-GUARDS: ok\n");
     return 0;
