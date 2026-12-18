@@ -4627,7 +4627,9 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
     const int tp_min = 2;
 #endif
     if ((par == flash_pp::Par::PP && (e->ng < 2 || e->ng > 16)) || (par != flash_pp::Par::PP && (e->ng < tp_min || e->ng > tp_max))) {
-        fprintf(stderr, "qflash: %s GPUs required (%d given)\n", par == flash_pp::Par::PP ? "2 to 16" : tp_max == 3 ? (tp_min == 1 ? "1 to 3" : "2 or 3") : (tp_min == 1 ? "1 to 4" : "2 to 4"), e->ng);
+        fprintf(stderr, "qflash: %s GPUs required (%d given)\n",
+                (par == flash_pp::Par::PP ? std::string("2 to 16") : tp_max == 3 ? std::string(tp_min == 1 ? "1 to 3" : "2 or 3")
+                 : std::string(tp_min == 1 ? "1 to " : "2 to ") + std::to_string(tp_max)).c_str(), e->ng);
         delete e;
         return nullptr;
     }
@@ -5316,7 +5318,7 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
             if (par == flash_pp::Par::PP && !e->steer.empty() && e->ng <= 3) { par = flash_pp::Par::TP; why = "auto: steering vectors need TP"; }
             if (flash_pp::small_par_override(par, e->small) != par) { par = flash_pp::Par::TP; why = "auto: two small cards run TP2 in small-VRAM mode"; }  // [q4-two-small-r1]
             if (par == flash_pp::Par::TP && e->ng > kMaxTp) {
-                fprintf(stderr, "qflash: TP runs on 2 to 4 GPUs (%d given)\n", e->ng);
+                fprintf(stderr, "qflash: TP runs on 2 to %d GPUs (%d given)\n", kMaxTp, e->ng);
                 return nullptr;  // (the start guard joins the threads and releases the engine)
             }
             // (test only: the same on fewer cards, with one of the test hooks of these stops)
@@ -6272,6 +6274,7 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
         for (Worker* w : e->pph->S) w->set_serving();
     ng_guard.ok = true;  // the engine is live: the guard stands down
     return e;
+}
 // the C boundary: qe_create never throws (the server calls it through ctypes). The loader-thread and n-gram
 // failures carry their own message where they join; the catches here are the net for everything else.
 void* qe_create(const char* model_dir, const char* devices, int max_t, const char* split_s) {
