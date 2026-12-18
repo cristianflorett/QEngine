@@ -4517,11 +4517,21 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
             return nullptr;
         }
         if (par == flash_pp::Par::PP && kv_ram_mode() && ndev > 3) {
-            refuse4(pptp ? "FLASH_PAR=pptp needs the KV in VRAM (FLASH_KV=ram is not supported by the pipeline stages)"
-                         : "FLASH_PAR=pp needs the KV in VRAM (FLASH_KV=ram is not supported by the pipeline stages)");
-            return nullptr;
+            if (!env_int("FLASH_KV_PP", 0)) {  // FLASH_KV_PP=1: opt-in for FLASH_KV=ram under FORCED mode B (pp / pptp);
+                // auto and pp_prefill keep their refusals above and below this block untouched
+                refuse4(pptp ? "FLASH_PAR=pptp needs the KV in VRAM (FLASH_KV=ram is not supported by the pipeline stages)"
+                             : "FLASH_PAR=pp needs the KV in VRAM (FLASH_KV=ram is not supported by the pipeline stages)");
+                return nullptr;
+            }
+            fprintf(stderr, "qflash: FLASH_KV_PP=1: KV in RAM under the pipeline stages is opt-in (forced mode B on 4+ "
+                    "cards; pp / pptp on 2-3 cards keeps its old fallback to TP): the pool is sized per stage (stage_nq: "
+                    "the stage's QSA layers + MTP on the last, 4|4|5 on TP2xPP3; the per-position bytes clamp to the "
+                    "worst stage so all ranks keep identical pool rows), the machine total stays the 13-layer one the "
+                    "host RAM plan budgets; keep the context at 262144 or below and watch the host RAM plan; auto and "
+                    "pp_prefill keep refusing it\n");
         }
-        if (par == flash_pp::Par::PP && kv_ram_mode()) {
+        if (par == flash_pp::Par::PP && kv_ram_mode() && ndev <= 3) {  // (the ndev > 3 case above either refused or took
+            // the opt-in; ≤3 keeps its old silent fallback to TP)
             fprintf(stderr, "qflash: FLASH_PAR=pp needs the KV in VRAM (FLASH_KV=ram is not supported by the pipeline stages): tp used\n");
             par = flash_pp::Par::TP;
             pptp = false;  // (review M1: the TP fallback must not keep the PP x TP set-up)
@@ -5004,6 +5014,7 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
                     in.total / 1e9, tot / 1e9, shared > 0 ? " and the shared n-gram table" : "", share);
         }
         set_kv_ram_plan(-1);  // (a second engine in the process starts from the request again, review L6)
+        set_kv_worst_nq(0);   // (same for the pipeline pool clamp)
         if (kv_ram_mode()) {  // the KV pool in host RAM, pinned at start (club-3090 #1966: it was not in the plan)
             const double w = (double)e->ctx, seats = (double)std::clamp(max_seqs_env(), 1, kMaxSlots);
             in.kv_tok = kv_ram_tok_bytes();
@@ -5713,6 +5724,13 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
         e->ppb_bounds = pptp ? pptp_bounds(groups, env_ll("FLASH_PPB_SPLIT_CTX", 32768), &err, (double)GRP_BYTES)
                              : pp_bounds(e->ng, env_ll("FLASH_PPB_SPLIT_CTX", 32768), true, &err, (double)GRP_BYTES);
         if (e->ppb_bounds.empty()) { fprintf(stderr, "qflash: %s\n", err.c_str()); return nullptr; }
+        if (kv_ram_mode() && env_int("FLASH_KV_PP", 0)) {  // the pool rows are a cross-rank invariant (Worker::
+            int worst = 0;                                 // alloc_state, flash.cu): bill every rank the heaviest
+            for (int s = 0; s + 1 < (int)e->ppb_bounds.size(); s++)  // stage's KV layers, so one cap_tok and one
+                worst = std::max(worst, flash_pp::stage_nq(s, (int)e->ppb_bounds.size() - 1,  // rows_ serve all the
+                                                           e->ppb_bounds[s], e->ppb_bounds[s + 1]));           // ranks alike
+            set_kv_worst_nq(worst);                        // (0 without the opt-in: ranks size on their own nq)
+        }
         ng_done.wait();  // (the stages size their expert budgets at load: after the host registrations)
         std::vector<int> tps;
         if (pptp) {  // PP x TP: every rank of every stage (the server's workers W, ng = all of them)
@@ -6573,8 +6591,9 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
     }
     int img_cnt = 0;
     for (int i = 0; i < n; i++) img_cnt += ids[i] >= kImgToken;
-    if (img_cnt && e->ppb && e->ppb->nstage() != e->ng) {
-        fprintf(stderr, "[qflash] start: image prompts are not supported with FLASH_PAR=pptp; run with FLASH_PAR=tp or pp\n");
+    static const bool pptp_img = env_int("QE_PPTP_IMG", 0) != 0;  // (pairs with the vision caps of server/engine.py: both flip together)
+    if (flash_pp::pptp_image_refused(img_cnt, e->ppb != nullptr, e->ppb ? e->ppb->nstage() : 0, e->ng, pptp_img)) {
+        fprintf(stderr, "[qflash] start: image prompts are not supported with FLASH_PAR=pptp; run with FLASH_PAR=tp or pp (or QE_PPTP_IMG=1)\n");
         return QE_START_BAD_INPUT;
     }
     if (img_cnt != img_rows || (img_cnt && (!img || !rope3))) {
@@ -6599,6 +6618,18 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
     bool l_ck = false;         // the resume point L is a checkpoint the conversation keeps ([qfn-ck-near])
     double ms_save = 0, ms_pin = 0;
 
+    if (img_cnt && s.L > 0) {
+        // (QE_PPTP_IMG) resuming an image prompt from a cached prefix whose resume point is at or before the
+        // prompt's last image row embeds image rows from i0 > 0: a shape no RESUMED image start ever ran (a
+        // fresh start ran the identical (6259, 1933) micro-batch and survived; the fatal configuration is the
+        // intersection with the just-restored prefix — 2026-11-20 stage-0 async launch failure, mechanism
+        // unpinned; see flash_pp::pptp_img_reuse_refused). Prefill from 0 instead: the shape of every healthy
+        // image prompt.
+        int last_img = -1;
+        for (int i = n - 1; i >= 0; i--)
+            if (ids[i] >= kImgToken) { last_img = i; break; }
+        if (flash_pp::pptp_img_reuse_refused(img_cnt, e->ppb != nullptr, e->ppb ? e->ppb->nstage() : 0, e->ng, pptp_img, s.L, last_img))
+            s = FE::Src{};
     }
     e->hold = s.c;
     int L = 0, y = -1;
