@@ -53,6 +53,25 @@ hf download bpx03/Qwen3.8-Flash-Next-QEngine --revision v1.3.4 --local-dir model
 server/run.sh 8080 --model models/Qwen3.8-Flash-Next-QE-INT4-v1.3.4       # Docker: -e QE_MODEL=/app/models/...-v1.3.4
 ```
 
+**INT8 (W8) checkpoints** (`qfn-int8-v2` format). The converter (`tools/quant_int8.py`) writes a self-contained
+checkpoint directory: body shards of at most 20 GiB grouped by transformer layer; converted matrices carry
+`.weight_packed` (offset-binary INT8 codes), `.weight_scale` (BF16, one scale per 128-wide group) and
+`.weight_shape`, every other tensor is stored byte-identical to the source; `qfn-int8-manifest.json` maps every
+tensor to its shard, records the source digests and carries the n-gram table identity with a `sha256`; the INT8
+n-gram table is copied into the checkpoint by default (`--link-ngram` hard-links it, `--external-ngram` records the
+identity only and expects the table mounted with `FLASH_NGRAM_PATH`). The runtime detects the format from the
+checkpoint itself (manifest present, tensor shapes): nothing in the image or the binary selects INT8, and INT4
+checkpoints keep loading exactly as before. Converting and checking:
+
+```bash
+python3 tools/quant_int8.py --src <bf16 checkpoint dir> --out <int8 dir> --ngram-from <ngram_int8 dir> --kv-from <kv template dir>
+python3 tools/quant_int8.py --check <int8 dir>               # shards, manifest, n-gram identity
+python3 tools/quant_int8.py --check <int8 dir> --src <dir>   # also re-quantizes and compares codes/scales
+```
+
+`--check` is the acceptance gate: a directory it rejects is not served. The W8 runtime and its memory needs are
+covered under "What runs in which precision" and the model's settings rows in [advanced.md](../advanced.md).
+
 **What runs in which precision** (1.3.4.1 default weights; the files store exactly these formats except where noted):
 
 | part | precision | note |
