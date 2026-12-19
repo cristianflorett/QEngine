@@ -718,6 +718,7 @@ inline void ckpt_format_init(const SafeTensors& st) {
 // runtimes dispatched the INT8 checkpoint to the empty W4: gemm_w4 launches rb = (n + 31) / 32 = 0 blocks
 // (gemm.cu gemm_cfg) and gemv_w4h tiles = n / 16 = 0 (gemv.cu): a zero-block grid is cudaErrorInvalidValue,
 // caught by the next PCHK (the "after ple" of the TP6 micro-window). Same fix as 820eef9 on vision/pptp-int8-v2.
+// The sentinel tests/flash_ple_route_unit.cu pins this table and the ngpu = 6 plan on the CPU.
 enum class PleRoute { W8, W4Gemm, W4Gemv };  // W8: rows8 (m > 8) / gemv_w8; W4Gemm: prefill gemm_w4; W4Gemv: gemv_w4h
 inline PleRoute ple_route(const W8& key8, bool pf) { return key8.q ? PleRoute::W8 : (pf ? PleRoute::W4Gemm : PleRoute::W4Gemv); }
 constexpr int NGRAM_Q8_ROW = qtypes::row_bytes(qtypes::QT_NG_Q8, PLE_DIM);  // INT8 n-gram row: 160 int8, then the fp16 scale; the
