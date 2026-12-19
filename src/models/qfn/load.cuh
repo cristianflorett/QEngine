@@ -509,6 +509,14 @@ void Worker::rows8(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m
 }
 static const bool g_kchk = env_int("FLASH_KCHK", 0);
 #define KCHK(name) do { if (g_kchk) { cudaError_t e_ = cudaDeviceSynchronize(); if (e_ != cudaSuccess) { fprintf(stderr, "kernel %s: %s\n", name, cudaGetErrorString(e_)); exit(1); } } } while (0)
+// First observation on this host thread, not necessarily the source of an asynchronous error.
+static void pf_peek(int stage, int rank, int layer, const char* boundary) {
+    const cudaError_t e = cudaPeekAtLastError();
+    if (e == cudaSuccess) return;
+    fprintf(stderr, "[FLASH_KCHK] stage=%d rank=%d layer=%d first observed at %s: %s (%d)\n",
+            stage, rank, layer, boundary, cudaGetErrorName(e), (int)e);
+    exit(1);
+}
 
 // Several workers whose kernels wait on each other on one card (TP ranks sharing a card: a TP4 test on 3 cards,
 // devices 0,1,2,2): a spin-waiting kernel of one rank can hold every SM while the peer rank's producer kernel waits for

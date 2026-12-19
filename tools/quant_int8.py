@@ -12,7 +12,7 @@ The QFN body is written as shards (model-00001-of-000NN.safetensors, each <= --m
 20 GiB, grouped per transformer layer; PLE/n-gram-adjacent tensors go to the final shard); every manifest
 tensor names its shard. The manifest records a sha256 digest of the source index (or of the sorted source
 weight-file inventory) plus optional --source-repo/--source-revision describing what was ACTUALLY converted.
-The Flash-Next engine (src/models/qfn/) loads QFN output; the 27B engine (libqengine) reads INT4 weights only.
+The Flash-Next engine (src/flash/) loads QFN output; the 27B engine (libqengine) reads INT4 weights only.
 
 RTN uses BF16(absmax / 127), nearest-even rounding, and clamp [-127, 127]. --search N searches N clip ratios in
 [0.80, 1], with ratio 1 always included. NaN or Inf anywhere in a quantized matrix is a hard error naming the
@@ -868,9 +868,9 @@ def cmd_make_qfn(a, cfg):
         "shard_limit_bytes": a.max_shard_bytes,
         "tensors": {"converted": converted, "preserved": preserved, "excluded": excluded},
         "ngram": ngram,
-        "runtime_supported": False,
-        "runtime_support_reason": ("no runtime in this repository executes INT8 W8 checkpoints yet; "
-                                   "the runtime is proposed separately")
+        "runtime_supported": True,
+        "runtime_support_reason": ("the flash INT8 W8 runtime executes this checkpoint "
+                                   "(loaded and served per qfn-int8-manifest.json)")
     }
     with open(os.path.join(a.out, "qfn-int8-manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)
