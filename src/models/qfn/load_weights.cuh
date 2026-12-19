@@ -1237,6 +1237,8 @@ constexpr long long kKvRamDefaultTokens = 1000000;
 static long long g_kv_ram_plan = -1;
 void set_kv_ram_plan(long long tokens) { g_kv_ram_plan = tokens; }
 long long kv_ram_plan() { return g_kv_ram_plan; }
+static int g_kv_worst_nq = 0;
+void set_kv_worst_nq(int n) { g_kv_worst_nq = n; }  // the pipeline pool clamp (Worker::alloc_state)
 long long kv_ram_tokens() {
     // empty = unset (src/common/env.h); a value that does not parse (no number, junk after the k/M/G suffix): warning + default
     auto num = [](const char* v, double* x) {

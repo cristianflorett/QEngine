@@ -298,6 +298,9 @@ struct KvPool {
 };
 constexpr bool kKvRamDefault = false;  // FLASH_KV default (ram | vram)
 bool kv_ram_mode();          // FLASH_KV / FLASH_KV_STREAM
+// FLASH_KV=ram under a pipeline (FLASH_KV_PP): the worst stage_nq over the plan's bounds, so every rank sizes the
+// same pool rows (set with the bounds, before the Workers are made; 0: no clamp, the rank sizes on its own nq_own)
+void set_kv_worst_nq(int n);
 long long kv_ram_tokens();   // FLASH_KV_RAM_TOKENS
 // KV cache format (FLASH_KV_BITS, resolved once, engine.cu): FP8 (default) or 4-bit ([qfn-kv4-real]). FP8: K / V rows of
 // 256 e4m3 bytes per (row, kv head), one float scale each. 4-bit: 128 bytes of nibbles per (row, kv head) (byte i = code

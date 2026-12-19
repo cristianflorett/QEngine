@@ -27,7 +27,7 @@ void Worker::kvs_set_pe(int pe) {
         logged = pe;
         if (p_.rank == 0)
             fprintf(stderr, "[flash] KV in RAM: block cache in use %d of %d blocks (%.0f of %.0f MB per card)\n", pe, kvs_P_,
-                    pe * IDX_R * kv_ram_tok_bytes() / 1e6, kvs_P_ * IDX_R * kv_ram_tok_bytes() / 1e6);
+                    pe * IDX_R * kv_nq_own(p_) * kv_layer_tok_bytes() / 1e6, kvs_P_ * IDX_R * kv_nq_own(p_) * kv_layer_tok_bytes() / 1e6);
     }
 }
 
