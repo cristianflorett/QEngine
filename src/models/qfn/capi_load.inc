@@ -200,7 +200,8 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
     const bool forced = par != flash_pp::Par::AUTO;
     const bool user_par = par_req != flash_pp::Par::AUTO;  // ([q4-two-small-r1fix] review L2) FLASH_PAR itself, not a 2-card default
     const bool box = box_report_wanted(e->devs, pptp);  // (remote diagnosis: 4+ cards, PP x TP, FLASH_BOX_REPORT=1)
-    // TP runs on 2 to 4 cards (4 under auto: only with verified peer access, pick_par #12); mode A's TP decode on 2 or 3
+    // TP runs on 2 to kMaxTp (6) cards (automatic TP stays at 4: only with verified peer access, pick_par #12); mode A's
+    // TP decode on 2 or 3
     if (!forced && e->ng > kMaxTp) par = flash_pp::Par::PP;
     const int tp_max = par == flash_pp::Par::PP_PREFILL ? 3 : kMaxTp;
 #ifdef QE_Q35
@@ -209,7 +210,9 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
     const int tp_min = 2;
 #endif
     if ((par == flash_pp::Par::PP && (e->ng < 2 || e->ng > 16)) || (par != flash_pp::Par::PP && (e->ng < tp_min || e->ng > tp_max))) {
-        fprintf(stderr, "qflash: %s GPUs required (%d given)\n", par == flash_pp::Par::PP ? "2 to 16" : tp_max == 3 ? (tp_min == 1 ? "1 to 3" : "2 or 3") : (tp_min == 1 ? "1 to 4" : "2 to 4"), e->ng);
+        fprintf(stderr, "qflash: %s GPUs required (%d given)\n",
+                (par == flash_pp::Par::PP ? std::string("2 to 16") : tp_max == 3 ? std::string(tp_min == 1 ? "1 to 3" : "2 or 3")
+                 : std::string(tp_min == 1 ? "1 to " : "2 to ") + std::to_string(tp_max)).c_str(), e->ng);
         delete e;
         return nullptr;
     }
@@ -902,7 +905,7 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
             if (par == flash_pp::Par::PP && !e->steer.empty() && e->ng <= 3) { par = flash_pp::Par::TP; why = "auto: steering vectors need TP"; }
             if (flash_pp::small_par_override(par, e->small) != par) { par = flash_pp::Par::TP; why = "auto: two small cards run TP2 in small-VRAM mode"; }  // [q4-two-small-r1]
             if (par == flash_pp::Par::TP && e->ng > kMaxTp) {
-                fprintf(stderr, "qflash: TP runs on 2 to 4 GPUs (%d given)\n", e->ng);
+                fprintf(stderr, "qflash: TP runs on 2 to %d GPUs (%d given)\n", kMaxTp, e->ng);
                 return nullptr;  // (the start guard joins the threads and releases the engine)
             }
             // (test only: the same on fewer cards, with one of the test hooks of these stops)

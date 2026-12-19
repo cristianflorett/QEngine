@@ -208,8 +208,9 @@ target_link_libraries(qe_w8q PRIVATE CUDA::cudart CUDA::cuda_driver)
 # + the QE_Q35 branches of src/models/qfn/): each variant's engine sources compile ONCE
 # into an OBJECT library (position independent), and its runner and its C API library (server/qe_capi.h tier 0) link
 # the same objects, so their device code is identical by construction. Only main.cpp / capi.cpp are per target.
-set(QE_QFN_ENGINE_SRC src/models/qfn/engine.cu src/models/qfn/kv_seq.cu src/models/qfn/exchange_pp.cpp
-                      src/models/qfn/load_probe.cu src/common/build_id.cpp)
+set(QE_QFN_ENGINE_SRC src/models/qfn/engine.cu src/models/qfn/plan.cu src/models/qfn/kv_seq.cu src/models/qfn/exchange_pp.cpp
+                      src/models/qfn/load_probe.cu src/common/build_id.cpp)  # plan.cu: make_plan / plan_groups live there
+# (the same translation unit tests/flash_tp5_plan_unit links on a host without any GPU: every engine target calls them)
 add_library(qfn_obj OBJECT ${QE_QFN_ENGINE_SRC})
 add_library(qwen4_obj OBJECT ${QE_QFN_ENGINE_SRC})
 target_compile_definitions(qwen4_obj PRIVATE QE_Q35=1)
@@ -249,7 +250,7 @@ foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_ord
           env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit disk_tier_plan_unit disk_tier_ram_unit
           ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit qtypes_unit kv_place_unit smem_limit_unit
           dsv4_vguard_unit dsv4_plan_unit flash_checkpoint_unit conformidade_guards_unit mtp_manifest_contract_unit sidecar_unit
-          kvpp_gate_contract_unit pp_int8_pricing_unit borrow_tails_unit qfn_int8_slot_down_unit)
+          kvpp_gate_contract_unit pp_int8_pricing_unit borrow_tails_unit qfn_int8_slot_down_unit qfn_rank_shared_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
@@ -259,7 +260,7 @@ foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_ord
     if(t STREQUAL qfn_int8_slot_down_unit)  # the slot-down contract builds the QE_FLASH_WF path
       target_compile_definitions(${t} PRIVATE QE_FLASH_WF=1)
     endif()
-    if(t STREQUAL conformidade_guards_unit OR t STREQUAL mtp_manifest_contract_unit OR t STREQUAL pp_int8_pricing_unit OR t STREQUAL borrow_tails_unit OR t STREQUAL qfn_int8_slot_down_unit)  # the contract tests read the guarded sources (see their headers)
+    if(t STREQUAL conformidade_guards_unit OR t STREQUAL mtp_manifest_contract_unit OR t STREQUAL pp_int8_pricing_unit OR t STREQUAL borrow_tails_unit OR t STREQUAL qfn_int8_slot_down_unit OR t STREQUAL qfn_rank_shared_unit)  # the contract tests read the guarded sources (see their headers)
       target_compile_definitions(${t} PRIVATE QE_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")
     endif()
     add_test(NAME ${t} COMMAND ${t})
@@ -336,6 +337,13 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_int8_unit.cu AND NOT WIN32)
   target_link_libraries(flash_int8_unit PRIVATE qflash CUDA::cudart CUDA::cuda_driver)
   add_test(NAME flash_int8_unit COMMAND flash_int8_unit)
   set_tests_properties(flash_int8_unit PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+  # five/six-rank fixture (TP5 / TP6): the uneven head splits, the padded exchange slots and the multi-sender QSA
+  # combine (GPU window: exit 77 = fewer cards than ranks, like flash_int8_unit; --ranks 6 runs the six-rank plan)
+  add_executable(flash_tp5_unit tests/flash_tp5_unit.cu)
+  target_include_directories(flash_tp5_unit PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  target_link_libraries(flash_tp5_unit PRIVATE qflash CUDA::cudart CUDA::cuda_driver)  # make_plan / plan_groups
+  add_test(NAME flash_tp5_unit COMMAND flash_tp5_unit)
+  set_tests_properties(flash_tp5_unit PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 endif()
 
 # GLM-5.3-Flash engine; only where src/models/glm is present
@@ -360,4 +368,32 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/engine.cu AND NOT WIN32)
   target_compile_definitions(qglm PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   target_link_libraries(qglm PRIVATE CUDA::cudart CUDA::cuda_driver CUDA::cublas)
   set_source_files_properties(src/models/glm/tier_lane.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mtune=znver4")
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_tp5_plan_unit.cu)  # the CPU part of the TP5 / TP6 fixture: the planning
+  # rules (make_plan / q_owner / comm_pair_bit / comm_wanted) linked against plan.cu alone - no engine,
+  # no CUDA call, no libcuda: a real ctest entry that also passes on a host without any GPU
+  add_executable(flash_tp5_plan_unit tests/flash_tp5_plan_unit.cu src/models/qfn/plan.cu)
+  target_include_directories(flash_tp5_plan_unit PRIVATE src)
+  target_link_libraries(flash_tp5_plan_unit PRIVATE CUDA::cudart)
+  add_test(NAME flash_tp5_plan_unit COMMAND flash_tp5_plan_unit)
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_q35_plan_unit.cu)  # the same CPU planning sentinel with the QE_Q35
+  # dims: plan.cu compiled a second time with -DQE_Q35 (the dims are constexpr per config, so the two configs need
+  # their own translation unit) - the guard against an engine target losing plan.cu again, plus the q35 splits
+  add_executable(flash_q35_plan_unit tests/flash_q35_plan_unit.cu src/models/qfn/plan.cu)
+  target_compile_definitions(flash_q35_plan_unit PRIVATE QE_Q35=1)
+  target_include_directories(flash_q35_plan_unit PRIVATE src)
+  target_link_libraries(flash_q35_plan_unit PRIVATE CUDA::cudart)
+  add_test(NAME flash_q35_plan_unit COMMAND flash_q35_plan_unit)
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_ple_route_unit.cu)  # [qfn-ple-w8] the PLE launcher-route sentinel
+  # (the INT8 checkpoint dispatches by the loaded W8 pair; the empty W4 was the zero-block launch, invalid argument
+  # after ple) plus the ngpu=6 planning rules, 0/7 rejected: no CUDA call, ctest passes without a GPU
+  add_executable(flash_ple_route_unit tests/flash_ple_route_unit.cu src/models/qfn/plan.cu)
+  target_include_directories(flash_ple_route_unit PRIVATE src)
+  target_link_libraries(flash_ple_route_unit PRIVATE CUDA::cudart)
+  add_test(NAME flash_ple_route_unit COMMAND flash_ple_route_unit)
 endif()

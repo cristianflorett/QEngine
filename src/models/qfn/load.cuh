@@ -509,6 +509,7 @@ void Worker::rows8(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m
 }
 static const bool g_kchk = env_int("FLASH_KCHK", 0);
 #define KCHK(name) do { if (g_kchk) { cudaError_t e_ = cudaDeviceSynchronize(); if (e_ != cudaSuccess) { fprintf(stderr, "kernel %s: %s\n", name, cudaGetErrorString(e_)); exit(1); } } } while (0)
+
 // First observation on this host thread, not necessarily the source of an asynchronous error.
 static void pf_peek(int stage, int rank, int layer, const char* boundary) {
     const cudaError_t e = cudaPeekAtLastError();
@@ -750,78 +751,14 @@ __global__ void k_nf_rows(const float* __restrict__ r, size_t n, unsigned* __res
 }
 // [i73-sm120] FLASH_NF_SITES=1: first non-finite (layer, site) of the forward (rec[0] = code + 1 via CAS, rec[1] hits)
 __global__ void k_nf_site(const void* __restrict__ p, size_t n, int kind, unsigned code, unsigned* __restrict__ rec) { QE_IDLE_PROBE_SITE;
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
         const float v = kind == 0 ? reinterpret_cast<const float*>(p)[i]
                       : kind == 1 ? __bfloat162float(reinterpret_cast<const bf16*>(p)[i])
                                   : __half2float(reinterpret_cast<const __half*>(p)[i]);
         if (!isfinite(v)) { atomicCAS(rec, 0u, code + 1u); atomicAdd(rec + 1, 1u); return; }
     }
 }
-std::vector<Plan> make_plan(int ngpu, const std::vector<double>& wts) {
-    // 1 rank: a pipeline stage (whole layers, make_stage_plans); TP: 2 to kMaxTp (4) ranks (the comm / exchange buffers
-    // hold 4 ranks, k_idx_select gathers kMaxTp ranks' keys)
-    if (ngpu < 1 || ngpu > kMaxTp || (int)wts.size() != ngpu)
-        throw std::runtime_error("flash: 1 (pipeline stage), 2 to 4 tensor-parallel ranks and as many expert-group weights expected");
-#ifdef QE_Q35
-    // [qwen4-35b] 16 q heads / 32 value heads: 2 or 4 ranks split evenly; 3 ranks unevenly ([q35-tp3]: q 5 / 5 / 6, value
-    // heads 10 / 11 / 11 with a key head shared at a boundary, the extra heads on the last ranks: qbeg / qown)
-    static_assert(NQ % 4 == 0 && LNV % 4 == 0 && LNV % LNK == 0, "head splits over 2 cards");
-#else
-    static_assert(NQ % 6 == 0 && LNV % 6 == 0 && LNV % LNK == 0, "head splits over 2 and 3 cards");
-#endif
-    static_assert(NQ % 4 == 0 && LNV % 4 == 0 && (LNV / 4) % (LNV / LNK) == 0, "head splits over 4 cards (whole key heads per card)");
-    // expert groups (e * NGRP + g, e = 0..NE with NE the shared expert; Flash-Next 5 groups / NE 512, QE_Q35 4 / 256)
-    // spread by a largest-deficit interleave in proportion to the weights: consecutive groups of one expert land on
-    // different cards (per-token balance)
-    const int ng = (NE + 1) * NGRP;
-    double tot = 0;
-    for (double w : wts) tot += w;
-    std::vector<int> card(ng), cnt(ngpu, 0);
-    for (int k = 0; k < ng; k++) {
-        int best = 0;
-        double bd = -1e30;
-        for (int c = 0; c < ngpu; c++) {
-            const double d = wts[c] / tot * (k + 1) - cnt[c];
-            if (d > bd + 1e-12) { bd = d; best = c; }
-        }
-        card[k] = best;
-        cnt[best]++;
-    }
-    std::vector<Plan> v(ngpu);
-    for (int r = 0; r < ngpu; r++) {
-        Plan& p = v[r];
-        p.rank = r;
-        p.ngpu = ngpu;
-        p.gcard = card;
-        // DeltaNet: LNV / ngpu value heads, the key heads they use (3 value heads per key head; 3 cards: shared
-        // key heads at the boundaries); QSA: NQ / ngpu q heads (gate / o_proj / combine)
-#ifdef QE_Q35
-        {
-            auto beg = [ngpu](int n, int r) { const int b = n / ngpu, x = n % ngpu; return r * b + (r > ngpu - x ? r - (ngpu - x) : 0); };
-            p.v0 = beg(LNV, r);
-            p.v1 = beg(LNV, r + 1);
-            p.k0 = p.v0 / (LNV / LNK);
-            p.k1 = (p.v1 - 1) / (LNV / LNK) + 1;
-            p.q0 = beg(NQ, r);
-            p.q1 = beg(NQ, r + 1);
-        }
-#else
-        p.v0 = r * (LNV / ngpu);
-        p.v1 = (r + 1) * (LNV / ngpu);
-        p.k0 = p.v0 / (LNV / LNK);
-        p.k1 = (p.v1 - 1) / (LNV / LNK) + 1;
-        p.q0 = r * (NQ / ngpu);
-        p.q1 = (r + 1) * (NQ / ngpu);
-#endif
-        const int g = VOCAB / 128, a = g * r / ngpu, b = g * (r + 1) / ngpu;
-        p.voc0 = a * 128;
-        p.voc1 = b * 128;
-        p.period = 512 * ngpu;
-        p.own0 = 512 * r;
-        p.own = 512;
-    }
-    return v;
-}
+// make_plan / plan_groups live in plan.cu (the same translation unit a CPU-only ctest target links)
 
 static void pp_link_emul(size_t bytes, cudaStream_t st);
 // FLASH_TEST_LINK_HOST=1 (test, with FLASH_TEST_LINK_GBPS): the host link is slowed too: the staging ring's expert copies
@@ -870,12 +807,6 @@ std::vector<Plan> make_stage_plans(const std::vector<int>& b, const std::vector<
 std::vector<double> default_group_weights(int ngpu) {
     if (ngpu == 3) return {176, 160, 176};
     return std::vector<double>(std::max(ngpu, 1), 1.0);
-}
-
-int plan_groups(const Plan& p) {
-    int n = 0;
-    for (int c : p.gcard) n += c == p.rank;
-    return n;
 }
 
 namespace {
