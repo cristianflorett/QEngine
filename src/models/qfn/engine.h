@@ -461,11 +461,6 @@ template<int Bits> struct ExpertLayout {
 static_assert(ExpertLayout<4>::bytes == GRP_BYTES4);
 static_assert(ExpertLayout<8>::bytes == 998400);
 #endif
-// the expert group size a checkpoint's weight format carries (planning arithmetic; not device code)
-inline double weight_group_bytes(WeightFormat f) { return f == WeightFormat::Int8 ? (double)ExpertLayout<8>::bytes : (double)ExpertLayout<4>::bytes; }
-// the 128-wide expert group size of an opened checkpoint format: the host RAM plan and the pipeline planner size
-// the experts with it (INT8 groups are 998,400 B, not the INT4 506,880 B)
-inline size_t group_bytes(WeightFormat format) { return format == WeightFormat::Int8 ? ExpertLayout<8>::bytes : ExpertLayout<4>::bytes; }
 constexpr int MAXJOB = 896;              // job lists: at least this (3 cards: >= the groups of any card, 2565 x 0.34 + margin);
                                          // a card with more local groups (2 cards: ~1283) sizes them by plan_groups
 constexpr int PF_SHJ = 64;               // prefill: rows per shared-expert job (the shared expert sees every row)
@@ -706,7 +701,6 @@ inline void ckpt_format_init(const SafeTensors& st) {
 // runtimes dispatched the INT8 checkpoint to the empty W4: gemm_w4 launches rb = (n + 31) / 32 = 0 blocks
 // (gemm.cu gemm_cfg) and gemv_w4h tiles = n / 16 = 0 (gemv.cu): a zero-block grid is cudaErrorInvalidValue,
 // caught by the next PCHK (the "after ple" of the TP6 micro-window). Same fix as 820eef9 on vision/pptp-int8-v2.
-// The sentinel tests/flash_ple_route_unit.cu pins this table and the ngpu = 6 plan on the CPU.
 enum class PleRoute { W8, W4Gemm, W4Gemv };  // W8: rows8 (m > 8) / gemv_w8; W4Gemm: prefill gemm_w4; W4Gemv: gemv_w4h
 inline PleRoute ple_route(const W8& key8, bool pf) { return key8.q ? PleRoute::W8 : (pf ? PleRoute::W4Gemm : PleRoute::W4Gemv); }
 constexpr int NGRAM_Q8_ROW = qtypes::row_bytes(qtypes::QT_NG_Q8, PLE_DIM);  // INT8 n-gram row: 160 int8, then the fp16 scale; the

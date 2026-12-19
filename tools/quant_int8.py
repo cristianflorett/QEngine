@@ -12,7 +12,7 @@ The QFN body is written as shards (model-00001-of-000NN.safetensors, each <= --m
 20 GiB, grouped per transformer layer; PLE/n-gram-adjacent tensors go to the final shard); every manifest
 tensor names its shard. The manifest records a sha256 digest of the source index (or of the sorted source
 weight-file inventory) plus optional --source-repo/--source-revision describing what was ACTUALLY converted.
-The Flash-Next engine (src/flash/) loads QFN output; the 27B engine (libqengine) reads INT4 weights only.
+The Flash-Next engine (src/models/qfn/) loads QFN output; the 27B engine (libqengine) reads INT4 weights only.
 
 RTN uses BF16(absmax / 127), nearest-even rounding, and clamp [-127, 127]. --search N searches N clip ratios in
 [0.80, 1], with ratio 1 always included. NaN or Inf anywhere in a quantized matrix is a hard error naming the

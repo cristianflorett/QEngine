@@ -1775,17 +1775,6 @@ __global__ void k_gsum(const uint32_t* __restrict__ g, unsigned long long* __res
     for (int o = 128; o > 0; o >>= 1) { if ((int)threadIdx.x < o) sh[threadIdx.x] += sh[threadIdx.x + o]; __syncthreads(); }
     if (threadIdx.x == 0) out[blockIdx.x] = sh[0];
 }
-// the same digest for a checkpoint whose groups are not the INT4 stride (W8: 998,400 B): same math, runtime stride
-__global__ void k_gsum_w8(const uint32_t* __restrict__ g, unsigned long long* __restrict__ out, size_t group_bytes) {
-    const uint32_t* p = g + (size_t)blockIdx.x * (group_bytes / 4);
-    unsigned long long s = 0;
-    for (size_t i = threadIdx.x; i < group_bytes / 4; i += blockDim.x) s += (unsigned long long)p[i] * (1 + (i & 255));
-    __shared__ unsigned long long sh[256];
-    sh[threadIdx.x] = s;
-    __syncthreads();
-    for (int o = 128; o > 0; o >>= 1) { if ((int)threadIdx.x < o) sh[threadIdx.x] += sh[threadIdx.x + o]; __syncthreads(); }
-    if (threadIdx.x == 0) out[blockIdx.x] = sh[0];
-}
 static unsigned long long gmix(unsigned long long h, unsigned long long id) {
     unsigned long long x = h ^ (id * 0x9E3779B97F4A7C15ull);
     x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 29;
@@ -1827,10 +1816,7 @@ void Worker::gsum(int nw, unsigned long long* experts, unsigned long long* other
         if (maxdev) {
             unsigned long long* d;
             CUDA_CHECK(cudaMalloc(&d, (size_t)maxdev * 8));
-            if (GRP_BYTES != GRP_BYTES)
-                k_gsum_w8<<<maxdev, 256, 0, st_>>>(reinterpret_cast<const uint32_t*>(L.groups), d, GRP_BYTES);
-            else
-                k_gsum<<<maxdev, 256, 0, st_>>>(reinterpret_cast<const uint32_t*>(L.groups), d);
+            k_gsum<<<maxdev, 256, 0, st_>>>(reinterpret_cast<const uint32_t*>(L.groups), d);
             CUDA_CHECK(cudaMemcpyAsync(dsum.data(), d, (size_t)maxdev * 8, cudaMemcpyDeviceToHost, st_));
             CUDA_CHECK(cudaStreamSynchronize(st_));
             CUDA_CHECK(cudaFree(d));
