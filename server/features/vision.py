@@ -97,10 +97,12 @@ class VisionEncoder:
         self.image_token = cfg["image_token_id"]
         self.vstart, self.vend = cfg["vision_start_token_id"], cfg["vision_end_token_id"]
         ppf = os.path.join(model_dir, "processor_config.json")
-        if not os.path.exists(ppf):  # INT8 checkpoints regenerated without the sidecar: same values, flat
-            ppf = os.path.join(model_dir, "preprocessor_config.json")
-        pp = json.load(open(ppf))
-        pp = pp.get("image_processor", pp)
+        # [q35-vision] Qwen4: the image processor settings live in preprocessor_config.json; an INT8 checkpoint
+        # regenerated without the sidecar only has that flat file too. Either a missing processor_config.json or a
+        # null / missing image_processor falls back to preprocessor_config.json.
+        pp = json.load(open(ppf)).get("image_processor") if os.path.exists(ppf) else None
+        if pp is None:
+            pp = json.load(open(os.path.join(model_dir, "preprocessor_config.json")))
         self.mean = np.array(pp["image_mean"], np.float32)
         self.std = np.array(pp["image_std"], np.float32)
         self.min_pixels = pp["size"]["shortest_edge"]
