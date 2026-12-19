@@ -751,7 +751,7 @@ __global__ void k_nf_rows(const float* __restrict__ r, size_t n, unsigned* __res
 }
 // [i73-sm120] FLASH_NF_SITES=1: first non-finite (layer, site) of the forward (rec[0] = code + 1 via CAS, rec[1] hits)
 __global__ void k_nf_site(const void* __restrict__ p, size_t n, int kind, unsigned code, unsigned* __restrict__ rec) { QE_IDLE_PROBE_SITE;
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
         const float v = kind == 0 ? reinterpret_cast<const float*>(p)[i]
                       : kind == 1 ? __bfloat162float(reinterpret_cast<const bf16*>(p)[i])
                                   : __half2float(reinterpret_cast<const __half*>(p)[i]);
