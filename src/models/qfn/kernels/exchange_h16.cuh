@@ -7,9 +7,11 @@ __global__ void k_qxsend(const float* __restrict__ qb, int m, const __grid_const
     const int peer = blockIdx.x >= (unsigned)p.rank ? blockIdx.x + 1 : blockIdx.x;
     const unsigned s = *xc.seq + 1;
     float* dst = xc.recv[peer] + ((size_t)(s & (XSLOT - 1)) * p.ngpu + p.rank) * XROWS * qper(p);
-    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * qper(p) / 4; idx += gridDim.y * blockDim.x) {
-        const int t = idx / (qper(p) / 4), r = idx % (qper(p) / 4);
-        reinterpret_cast<float4*>(dst)[idx] = reinterpret_cast<const float4*>(qb + ((size_t)t * (NQ + 4) + p.q0) * HD)[r];
+    const int nh = p.q1 - p.q0, rw = HD / 4;  // float4 per head
+    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * nh * rw; idx += gridDim.y * blockDim.x) {
+        const int t = idx / (nh * rw), hr = idx - t * nh * rw, hl = hr / rw, r = hr % rw;
+        reinterpret_cast<float4*>(dst)[((size_t)t * QCAP(p) + hl) * rw + r] =
+            reinterpret_cast<const float4*>(qb + ((size_t)t * (NQ + 4) + p.q0 + hl) * HD)[r];
     }
     xsend_done(xc, peer, s, p);
 }
@@ -20,12 +22,13 @@ __global__ void k_qxsend16(const float* __restrict__ qb, int m, const __grid_con
     const int peer = blockIdx.x >= (unsigned)p.rank ? blockIdx.x + 1 : blockIdx.x;
     const unsigned s = *xc.seq + 1;
     __half* dst = reinterpret_cast<__half*>(xc.recv[peer] + ((size_t)(s & (XSLOT - 1)) * p.ngpu + p.rank) * XROWS * qper(p));
-    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * qper(p) / 8; idx += gridDim.y * blockDim.x) {
-        const int t = idx / (qper(p) / 8), r = idx % (qper(p) / 8);
-        const float4* src = reinterpret_cast<const float4*>(qb + ((size_t)t * (NQ + 4) + p.q0) * HD) + 2 * r;
+    const int nh = p.q1 - p.q0;
+    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * nh * 32; idx += gridDim.y * blockDim.x) {
+        const int t = idx / (nh * 32), hr = idx - t * nh * 32, hl = hr / 32, r = hr % 32;  // 32 uint4 (8 halves) per head
+        const float4* src = reinterpret_cast<const float4*>(qb + ((size_t)t * (NQ + 4) + p.q0 + hl) * HD) + 2 * r;
         const float4 a = src[0], b = src[1];
         constexpr float k = 1.f / 16.f;
-        reinterpret_cast<uint4*>(dst)[idx] = make_uint4(f2h2(a.x * k, a.y * k), f2h2(a.z * k, a.w * k), f2h2(b.x * k, b.y * k), f2h2(b.z * k, b.w * k));
+        reinterpret_cast<uint4*>(dst)[((size_t)t * QCAP(p) + hl) * 32 + r] = make_uint4(f2h2(a.x * k, a.y * k), f2h2(a.z * k, a.w * k), f2h2(b.x * k, b.y * k), f2h2(b.z * k, b.w * k));
     }
     xsend_done(xc, peer, s, p);
 }
@@ -55,12 +58,13 @@ __global__ void k_qxlocal16(const float* __restrict__ qb, int m, const __grid_co
     const int owner = blockIdx.x >= (unsigned)p.rank ? blockIdx.x + 1 : blockIdx.x;
     const unsigned s = *xc.seq + 1;
     __half* dst = reinterpret_cast<__half*>(xc.recv[p.rank] + ((size_t)(s & (XSLOT - 1)) * p.ngpu + owner) * XROWS * qper(p));
-    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * qper(p) / 8; idx += gridDim.y * blockDim.x) {
-        const int t = idx / (qper(p) / 8), r = idx % (qper(p) / 8);
-        const float4* src = reinterpret_cast<const float4*>(qb + ((size_t)t * (NQ + 4) + qbeg(p, owner)) * HD) + 2 * r;
+    const int nh = q_count(owner, p.ngpu), hb = q_begin(owner, p.ngpu);
+    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * nh * 32; idx += gridDim.y * blockDim.x) {
+        const int t = idx / (nh * 32), hr = idx - t * nh * 32, hl = hr / 32, r = hr % 32;
+        const float4* src = reinterpret_cast<const float4*>(qb + ((size_t)t * (NQ + 4) + hb + hl) * HD) + 2 * r;
         const float4 a = src[0], b = src[1];
         constexpr float k = 1.f / 16.f;
-        reinterpret_cast<uint4*>(dst)[idx] = make_uint4(f2h2(a.x * k, a.y * k), f2h2(a.z * k, a.w * k), f2h2(b.x * k, b.y * k), f2h2(b.z * k, b.w * k));
+        reinterpret_cast<uint4*>(dst)[((size_t)t * QCAP(p) + hl) * 32 + r] = make_uint4(f2h2(a.x * k, a.y * k), f2h2(a.z * k, a.w * k), f2h2(b.x * k, b.y * k), f2h2(b.z * k, b.w * k));
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -77,15 +81,15 @@ __global__ void k_xsend16(const float* __restrict__ part, int m, const __grid_co
     const int peer = blockIdx.x >= (unsigned)p.rank ? blockIdx.x + 1 : blockIdx.x;
     const unsigned s = *xc.seq + 1 + ahead;
     float* dst = xc.recv[peer] + ((size_t)(s & (XSLOT - 1)) * p.ngpu + p.rank) * XROWS * xper(p);
-    const int qpc = QPC(p), h0 = qbeg(p, peer);
-    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * qpc * 32; idx += gridDim.y * blockDim.x) {
-        const int rec = idx >> 5, l8 = idx & 31, t = rec / qpc, hl = rec - t * qpc;
+    const int h0 = q_begin(peer, p.ngpu), nh = q_count(peer, p.ngpu);
+    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * nh * 32; idx += gridDim.y * blockDim.x) {
+        const int rec = idx >> 5, l8 = idx & 31, t = rec / nh, hl = rec - t * nh;
         const float* src = part + ((size_t)t * NQ + h0 + hl) * (HD + 2);
         const float L = src[HD + 1], inv = L > 0.f ? 1.f / L : 0.f;
         const float2* s2 = reinterpret_cast<const float2*>(src) + 4 * l8;  // records of HD + 2 floats: 8-byte aligned
         const float2 a0 = s2[0], a1 = s2[1], b0 = s2[2], b1 = s2[3];
         const float4 a = make_float4(a0.x, a0.y, a1.x, a1.y), b = make_float4(b0.x, b0.y, b1.x, b1.y);
-        float* rd = dst + (size_t)rec * XP16;
+        float* rd = dst + (size_t)(t * QCAP(p) + hl) * XP16;
         reinterpret_cast<uint4*>(rd)[l8] = make_uint4(f2h2(a.x * inv, a.y * inv), f2h2(a.z * inv, a.w * inv), f2h2(b.x * inv, b.y * inv), f2h2(b.z * inv, b.w * inv));
         if (l8 == 0) *reinterpret_cast<float2*>(rd + HD / 2) = make_float2(src[HD], L);
     }
@@ -110,7 +114,7 @@ __global__ void k_qsa_comb16(const float* __restrict__ part, int m, const float*
     const float* own = part + ((size_t)t * NQ + h) * (HD + 2);
     float M = __ldcg(own + HD);
     for (int g = 0; g < p.ngpu; g++)
-        if (g != p.rank) M = fmaxf(M, __ldcg(rb + ((size_t)g * XROWS * xper(p)) + ((size_t)t * QPC(p) + hl) * XP16 + HD / 2));
+        if (g != p.rank) M = fmaxf(M, __ldcg(rb + ((size_t)g * XROWS * xper(p)) + ((size_t)t * QCAP(p) + hl) * XP16 + HD / 2));
     float a = 0.f, L = 0.f;
     {
         const float mg = __ldcg(own + HD);
@@ -122,7 +126,7 @@ __global__ void k_qsa_comb16(const float* __restrict__ part, int m, const float*
     }
     for (int g = 0; g < p.ngpu; g++) {
         if (g == p.rank) continue;
-        const float* rec = rb + ((size_t)g * XROWS * xper(p)) + ((size_t)t * QPC(p) + hl) * XP16;
+        const float* rec = rb + ((size_t)g * XROWS * xper(p)) + ((size_t)t * QCAP(p) + hl) * XP16;
         const float mg = __ldcg(rec + HD / 2);
         if (mg == -INFINITY) continue;
         const float w = __expf(mg - M) * __ldcg(rec + HD / 2 + 1);

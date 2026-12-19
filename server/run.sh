@@ -86,7 +86,7 @@ fi
 _one=0
 [ "${#_req[@]}" = 1 ] && [ -n "${_model:-}" ] && grep -qsE '"model_type": *"(inkling2|qwen4_moe)' "$_model/config.json" && _one=1
 if [ "$_one" = 0 ] && [ "$_ds4" = 0 ] && { [ "${#_req[@]}" -lt 2 ] || [ "${#_req[@]}" -gt 3 ]; }; then
-  echo "QEngine: warning: ${#_req[@]} GPU(s) requested; the engines are tested on 2 and 3 GPUs (Flash-Next: 2 or 3 cards: tp; 4 cards: tp with peer access between all of them, else pp; 5+ cards: pp, pipeline stages; see docs/hardware.md)" >&2
+  echo "QEngine: ${#_req[@]} GPU(s) requested; 27B is tested on 2 and 3 GPUs. Flash-Next supports explicit FLASH_PAR=tp on 2 to 6 distinct GPUs; auto uses TP4 only with verified peer access and PP on 5+ cards (see docs/hardware.md)" >&2
 fi
 # no core dumps unless QE_CORE_DUMP=1 (issue #3): a crashed engine holds 50+ GB of pinned host memory and the GPU
 # mappings; writing its core kept the GPUs busy for minutes (a restart failed meanwhile) and is rarely usable. The

@@ -76,7 +76,7 @@ void Worker::alloc_staging() {
     xdummy_ = (unsigned*)dalloc(kXchgRanks * 4);  // [sender]
     if (comm_.xfer == kXferCE) {  // the sequence-number words the copy engine copies into the peers' flags
         xouti_ = (float*)dalloc((size_t)p_.ngpu * XROWS * xper(p_) * 4);
-        agw_ = (unsigned*)dalloc(4 * 4);
+        agw_ = (unsigned*)dalloc(kXchgRanks * 4);
     }
     // the pipelined partials (CE, and host staging unless FLASH_QSA_PIPE_HOST=0): the side stream of their copies and
     // their precomputed flag values

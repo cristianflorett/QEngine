@@ -379,7 +379,7 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                     int j = 0;
                     for (int g = 0; g < p_.ngpu; g++)
                         if (g != p_.rank)
-                            for (int h = g * QPC(p_); h < (g + 1) * QPC(p_); h++, j++)
+                            for (int h = q_begin(g, p_.ngpu); h < q_end(g, p_.ngpu); h++, j++)
                                 xs.push_back({qp.c_str(), h * 2 * HD, HD, 0, H, j * HD, 0});
                     L.qx = load_w8p(st, j * HD, H, xs, this, A, st_);
                     if (!qxb_) qxb_ = (float*)dalloc((size_t)PFM * L.qx.n * 4);
@@ -399,7 +399,7 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                     std::vector<RowSel> xr;
                     for (int g = 0; g < p_.ngpu; g++)
                         if (g != p_.rank)
-                            for (int h = g * QPC(p_); h < (g + 1) * QPC(p_); h++) xr.push_back({a + "q_proj", h * 2 * HD, h * 2 * HD + HD});
+                            for (int h = q_begin(g, p_.ngpu); h < q_end(g, p_.ngpu); h++) xr.push_back({a + "q_proj", h * 2 * HD, h * 2 * HD + HD});
                     L.qx4 = load_w4(st, xr, 0, -1, false, this, A, st_);
                     L.qx.n = L.qx4.n; L.qx.k = H;
                     if (!qxb_) qxb_ = (float*)dalloc((size_t)PFM * L.qx4.n * 4);
@@ -413,7 +413,7 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                 int j = 0;
                 for (int g = 0; g < p_.ngpu; g++)
                     if (g != p_.rank)
-                        for (int h = g * QPC(p_); h < (g + 1) * QPC(p_); h++, j++)
+                        for (int h = q_begin(g, p_.ngpu); h < q_end(g, p_.ngpu); h++, j++)
                             xb.push_back({q + (size_t)h * 2 * HD * H, H, HD, H, j * HD, 0});
                 L.qx = load_w8(j * HD, H, xb, this, A, st_);
                 if (!qxb_) qxb_ = (float*)dalloc((size_t)PFM * j * HD * 4);

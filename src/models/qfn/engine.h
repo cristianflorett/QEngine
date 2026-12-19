@@ -1,6 +1,6 @@
 #pragma once
 #include "../../common/kernels/fzar.cuh"
-// Qwen3.8-Flash-Next (qwen4_exp) decode engine for 2 or 3 GPUs: EP experts, TP GDN / QSA heads, QSA KV split by
+// Qwen3.8-Flash-Next (qwen4_exp) decode engine for 2 to 5 GPUs: EP experts, TP GDN / QSA heads, QSA KV split by
 // token position across the cards (each card owns `own` of every `period` positions), hyper-connection
 // residual 4 x 2560 replicated in fp32.
 #include "../../common/memory_others.h"
@@ -352,13 +352,13 @@ void set_host_link_gbps(double gbps);
 double host_link_gbps();
 long long oom_reserve_mb();  // FLASH_OOM_RESERVE_MB (64), 0 = off
 double yarn_factor();        // 0: off
-// ranks: 2, 3 or 4 (every split below divides: 24 QSA q heads, 48 DeltaNet value / 16 key heads, 512-position KV
-// ownership per period of 512 x ngpu positions), or 1: a pipeline stage (FLASH_PAR=pp / pp_prefill, exchange_pp_plan.h) that
-// holds whole layers [l0, l1) of the trunk; its collectives are local and its exchanges no-ops. PP x TP
-// (FLASH_PAR=pptp): a pipeline stage of 2 or 3 ranks, each holding its TP slice of the stage's layers [l0, l1).
-// tensor-parallel ranks at most: the comm layer's per-rank arrays (Comm::dev[4], pull mask 4 bits per rank) and the
-// QSA / row exchanges hold 4
-constexpr int kMaxTp = 4;
+// ranks: 1 (a pipeline stage, FLASH_PAR=pp / pp_prefill, exchange_pp_plan.h, whole layers [l0, l1) of the trunk; its
+// collectives are local and its exchanges no-ops), or 2 to kCommMaxRanks (6) tensor-parallel ranks. PP x TP
+// (FLASH_PAR=pptp): a pipeline stage of up to kMaxGroupTp ranks, each holding its TP slice of the stage's layers.
+// The QSA q heads (24) and DeltaNet heads (48 value / 16 key) no longer divide evenly at 5 ranks: the plan assigns
+// ranges by value (q_begin / q_end, v_begin / v_end) and every exchange slot is sized to q_capacity(), so the
+// slots have one stride; padding never participates in attention.
+constexpr int kMaxTp = kCommMaxRanks;
 static_assert(sizeof(((Comm*)nullptr)->dev) / sizeof(int) >= kMaxTp, "Comm holds kMaxTp ranks");
 // (issue #157) every per-rank array of the exchange kernels and their argument structs (Xchg, RowAg, AckP, FlagP,
 // QllSend, PllSend, k_qsa_comb2_ll's shared records) is sized by this, never by a literal: k_qsa_comb2_ll's literal
@@ -390,6 +390,20 @@ struct Plan {
     int voc0 = 0, voc1 = 0; // lm_head rows
     int period = 1536, own0 = 0, own = 512;  // KV positions p with (p % period) in [own0, own0 + own)
 };
+// QSA q heads of rank g of n ranks: uneven ranges (24 heads over 5 ranks -> 4, 5, 5, 5, 5). q_owner inverts the
+// split (the rank that owns head h); q_capacity sizes the exchange slots uniformly (the largest range, 5 at n = 5),
+// so every peer's slot stride is the same and only real heads are copied, read or summed.
+__host__ __device__ inline constexpr int q_begin(int g, int n) { return NQ * g / n; }
+__host__ __device__ inline constexpr int q_end(int g, int n) { return NQ * (g + 1) / n; }
+__host__ __device__ inline constexpr int q_count(int g, int n) { return q_end(g, n) - q_begin(g, n); }
+__host__ __device__ inline constexpr int q_owner(int h, int n) { return ((h + 1) * n - 1) / NQ; }
+__host__ __device__ inline constexpr int q_capacity(int n) { return (NQ + n - 1) / n; }
+// DeltaNet: value heads [v_begin, v_end) of rank g and the key heads they use (LNV / LNK value heads per key head,
+// key heads shared at rank boundaries as they are at 3 ranks)
+__host__ __device__ inline constexpr int v_begin(int g, int n) { return LNV * g / n; }
+__host__ __device__ inline constexpr int v_end(int g, int n) { return LNV * (g + 1) / n; }
+__host__ __device__ inline constexpr int k_begin(int g, int n) { return v_begin(g, n) / (LNV / LNK); }
+__host__ __device__ inline constexpr int k_end(int g, int n) { return (v_end(g, n) - 1) / (LNV / LNK) + 1; }
 // weights: relative share of expert groups per card (e.g. 176,160,176)
 std::vector<Plan> make_plan(int ngpu, const std::vector<double>& group_weights);
 // pipeline stages: one 1-rank plan per stage, stage s holding trunk layers [bounds[s], bounds[s + 1]) (exchange_pp_plan.h);
