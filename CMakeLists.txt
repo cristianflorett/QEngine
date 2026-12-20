@@ -249,10 +249,13 @@ foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_ord
           env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit disk_tier_plan_unit disk_tier_ram_unit
           ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit qtypes_unit kv_place_unit smem_limit_unit
           dsv4_vguard_unit dsv4_plan_unit flash_checkpoint_unit conformidade_guards_unit mtp_manifest_contract_unit sidecar_unit
-          pp_int8_pricing_unit borrow_tails_unit qfn_int8_slot_down_unit)
+          kvpp_gate_contract_unit pp_int8_pricing_unit borrow_tails_unit qfn_int8_slot_down_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
+    if(t STREQUAL kvpp_gate_contract_unit)  # the contract test reads the gated source (see the header of the test)
+      target_compile_definitions(${t} PRIVATE QE_FLASH_CAPI_SRC="${CMAKE_CURRENT_SOURCE_DIR}/src/models/qfn/capi_load.inc")
+    endif()
     if(t STREQUAL qfn_int8_slot_down_unit)  # the slot-down contract builds the QE_FLASH_WF path
       target_compile_definitions(${t} PRIVATE QE_FLASH_WF=1)
     endif()
