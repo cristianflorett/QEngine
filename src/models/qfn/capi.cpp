@@ -10,6 +10,7 @@
 #include "../../common/qe_log.h"
 #include "../../common/drv_gate.h"
 #include "tier_disk.h"
+#include "sidecar_load.h"
 #include "prefill_ngram.h"
 #include "../../common/kv_order.h"
 #include "drafter_lookup.h"
