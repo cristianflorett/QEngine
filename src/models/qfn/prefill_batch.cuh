@@ -151,7 +151,7 @@ Xchg Worker::xchg_outbox(int e, const Xchg& x, int par, size_t per) const {
     Xchg o = x;
     const ptrdiff_t slot = (ptrdiff_t)((size_t)par * p_.ngpu + p_.rank) * XROWS * per;
     float* const ob = e == 0 ? xout_ : e == 1 ? xoutc_ + (size_t)par * p_.ngpu * XROWS * xper(p_) : xouti_;
-    for (int g = 0; g < kXchgRanks; g++) {
+    for (int g = 0; g < p_.ngpu; g++) {
         o.recv[g] = (float*)((uintptr_t)(ob + (size_t)g * XROWS * xper(p_)) - (uintptr_t)(slot * 4));
         o.flags[g] = xdummy_;
     }
@@ -1217,6 +1217,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
             if (dfl_ || cpt_cap_) dfl_tap(li, mc, off, n);  // [q35-dflash-build]
             if (L.full) qsa(L, li, 0, mc);
             else gdn(L, li, 0, mc);
+            if (g_kchk) pf_peek(p_.stage, p_.rank, li, L.full ? "after qsa" : "after gdn");
             hc_write(mc);
             flush_y(mc);
         }
@@ -1225,6 +1226,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
         posd_ = posd0;
         curpos_ = posd_;
         hc_read(L.hcm, n, true);
+        if (g_kchk) pf_peek(p_.stage, p_.rank, li, "before moe");
         moe(L, n);
         if (p_.ngpu == 1) {  // 1-rank pipeline stage: no all-reduce, the update reads the partial (roles swapped back below)
             std::swap(y_, part_);
@@ -1235,11 +1237,13 @@ void Worker::trunk_batch(int n, unsigned selmask) {
                               ll && mc <= kMaxBatchRows ? ll_idx_++ : -1);
             }
         }
+        if (g_kchk) pf_peek(p_.stage, p_.rank, li, "after batch AR");
         KCHK("AR batch");
         ypend_ = true;
         flush_y(n);
         if (p_.ngpu == 1) std::swap(y_, part_);
         steer(li, n, nullptr, st_, R_, nullptr, nullptr);
+        if (g_kchk) pf_peek(p_.stage, p_.rank, li, "layer end");
     }
     if (!p_.last()) return;  // pipeline stage before the last: Rb holds the rows for the next stage
     R_ = Rb + (size_t)(n - 1) * RW;  // only the last row needs the head

@@ -53,7 +53,9 @@ hf download bpx03/Qwen3.8-Flash-Next-QEngine --revision v1.3.4 --local-dir model
 server/run.sh 8080 --model models/Qwen3.8-Flash-Next-QE-INT4-v1.3.4       # Docker: -e QE_MODEL=/app/models/...-v1.3.4
 ```
 
-**INT8 (W8) checkpoints** (`qfn-int8-v2` format). The converter (`tools/quant_int8.py`) writes a self-contained
+### INT8 (W8) checkpoints
+
+(`qfn-int8-v2` format.) The converter (`tools/quant_int8.py`) writes a self-contained
 checkpoint directory: body shards of at most 20 GiB grouped by transformer layer; converted matrices carry
 `.weight_packed` (offset-binary INT8 codes), `.weight_scale` (BF16, one scale per 128-wide group) and
 `.weight_shape`, every other tensor is stored byte-identical to the source; `qfn-int8-manifest.json` maps every
@@ -71,6 +73,24 @@ python3 tools/quant_int8.py --check <int8 dir> --src <dir>   # also re-quantizes
 
 `--check` is the acceptance gate: a directory it rejects is not served. The W8 runtime and its memory needs are
 covered under "What runs in which precision" and the model's settings rows in [advanced.md](../advanced.md).
+
+**Serving an INT8 checkpoint.** Serve the directory like any other checkpoint (engine config or `--model` path); the
+loader reads the manifest, opens the shards and selects the W8 kernels per checkpoint. Useful overrides:
+`FLASH_NGRAM_PATH` (external table), `FLASH_MTP_FILE` / `FLASH_MTP_K` (MTP weights and draft depth),
+`FLASH_NGRAM_PIN=1` (force-pin the n-gram table).
+
+**What the machine needs.** INT8 expert groups are 998,400 B per 128-wide group (against 506,880 B at INT4), so all
+routed expert groups together are roughly 123 GB. The cards keep only what fits in their free VRAM next to everything
+else; the rest is pinned host RAM: about **92 GB on a 2-card host and about 72 GB on a 3-card host**, plus the base
+the server itself needs (process, pinned embeddings, KV archive and pinned prefixes, and the 51.8 GB n-gram table
+while it stays pinned). The experts are the one budget the start-up plan never reduces: when the host-backed experts
+do not fit, the plan says so at boot (a warning naming the experts' GB against the host's free RAM) and the pin guard
+refuses the load when the memory is really not there - the same rule INT4 follows. What does degrade is the n-gram
+table: on a host where it does not fit next to the experts it is served from the page cache instead of pinned, and
+the boot log says so (`n-gram table not pinned ... read from the page cache instead`). The start-up line prints the
+plan either way; the full plan table is printed by the CPU unit test `tests/host_budget_unit.cpp` when run with
+`QE_HOST_BUDGET_TABLE=1` (a test knob, not a server option). VRAM needs are the same as INT4: resident groups are
+chosen from the free memory reported per card at boot.
 
 **What runs in which precision** (1.3.4.1 default weights; the files store exactly these formats except where noted):
 

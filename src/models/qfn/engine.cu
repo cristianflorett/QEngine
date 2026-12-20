@@ -6,6 +6,7 @@
 #include "../../common/drv_gate.h"
 #define QE_FLASH_DEV_TU  // [q35-int6-rev L4] the one TU whose c_grp_bytes is set (engine.h)
 #include "engine.h"
+#include "slot_down.h"
 #include "exchange_pp_plan.h"
 #include "../../common/kv_slots.h"
 #include "drafter_lookup.h"

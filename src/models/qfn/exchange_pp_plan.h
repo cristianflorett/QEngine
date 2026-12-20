@@ -1,6 +1,6 @@
 #pragma once
-// Pipeline-parallel (PP) planning for the Flash-Next engine: pure host logic, no CUDA, so tests/qfn_pp_plan_unit.cpp
-// checks it with a plain C++ compiler.
+// Pipeline-parallel (PP) planning for the Flash-Next engine: pure host logic, no CUDA, so a plain C++
+// compiler can check it (no device headers reach this file).
 //
 // FLASH_PAR selects how the cards split the model:
 //   tp          tensor-parallel (today's default): every card holds a slice of every layer, all cards work on every
@@ -119,6 +119,18 @@ struct ModelBytes {
     double row_buf = 72.0 * 1024;             // prefill batch buffers per row (R, HC sums, x / xh, part, y, router, n-gram rows, MoE slots)
     double ctx_overhead = 0.9e9;              // CUDA context, cuBLAS / graph workspaces, small tables per card
 #endif
+    // INT4 group bytes (flash.h ExpertLayout<4>): this header stays CUDA-free, so the constant is spelled here; the
+    // loaders construct the plan with the opened checkpoint's group size (INT8: 998,400 B)
+    static constexpr double kInt4GroupBytes = 506880.0;
+    explicit ModelBytes(double group_bytes) {
+#ifdef QE_Q35
+        (void)group_bytes;  // the Qwen4 plan sizes its experts from ckpt_grp_bytes / ckpt_nf4
+#else
+        expert_layer = 2565.0 * group_bytes;
+        mtp_experts = 2565.0 * group_bytes;
+#endif
+    }
+    ModelBytes() = default;
 };
 
 // Prefill cost per layer, ms per 1K prompt tokens of ONE card doing the whole layer (TP measurements x 2 cards:
@@ -205,9 +217,10 @@ inline bool cards_uneven(const std::vector<CardSpeed>& c, double tol = 0.10, dou
     return false;
 }
 struct ModelBytes;
-inline double stage_host_bytes(int l0, int l1, bool last, double free_bytes);
+inline double stage_host_bytes(int l0, int l1, bool last, double free_bytes, double group_bytes);
 inline std::vector<int> partition_cards(int n, const CostModel& cm, double ctx, const DecodeCost& dc, double w,
-                                        const std::vector<CardSpeed>& cs, double h2d) {
+                                        const std::vector<CardSpeed>& cs, double h2d,
+                                        double group_bytes = ModelBytes::kInt4GroupBytes) {
     double pf_tot = cm.head_last, dc_tot = dc.head;
     for (int li = 0; li < kLayers; li++) { pf_tot += cm.layer(li, ctx); dc_tot += dc.layer(li); }
     return partition(n, kLayers, [&](int s, int l0, int l1) {
@@ -217,7 +230,7 @@ inline std::vector<int> partition_cards(int n, const CostModel& cm, double ctx, 
         const CardSpeed& c = cs[s];
         pf /= std::max(0.05, c.pf);
         de /= std::max(0.05, c.dc);
-        pf += stage_host_bytes(l0, l1, s == n - 1, c.free) / h2d * 1e3 / 4.096;  // ms per 1K prompt tokens
+        pf += stage_host_bytes(l0, l1, s == n - 1, c.free, group_bytes) / h2d * 1e3 / 4.096;  // ms per 1K prompt tokens
         return (1 - w) * pf / (pf_tot / n) + w * de / (dc_tot / n);
     });
 }
@@ -387,8 +400,8 @@ inline double view_res_bytes(const ModelBytes& mb, int l0, int l1, int ng) {
 }
 
 // expert bytes of a stage that do not fit next to its fixed part in free_bytes (host-backed, staged per micro-batch)
-inline double stage_host_bytes(int l0, int l1, bool last, double free_bytes) {
-    const ModelBytes mb;
+inline double stage_host_bytes(int l0, int l1, bool last, double free_bytes, double group_bytes) {
+    const ModelBytes mb(group_bytes);
     return stage_mem(mb, Card{free_bytes, 24e9}, l0, l1, last, true, 8704, 0.0, 2.0e9).host;
 }
 
