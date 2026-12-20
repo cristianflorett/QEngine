@@ -465,7 +465,11 @@ struct FE {
     std::vector<double> small_tots;
     bool small_auto_split = false;
     double small_extra = 0;  // (review M2) bytes per card the fit plans on top for a load margin above the calibrated one
-    SafeTensors st, mst;
+    SafeTensors st;
+    Checkpoint checkpoint;  // our INT8 additive route (the served lineage 5f053bdf): when the model directory carries
+                            // qfn-int8-manifest.json the manifest loader opens the MTP block next to the inventory it
+                            // validated (headers cross-checked); a manifest-less model just holds the recorded pair
+    SafeTensors& mst = checkpoint.mtp;  // (both routes land here: Worker::load and the pipeline builders keep taking &e->mst)
     HostTables ht;
     // [qfn-pf-bgap] the next prefill batch's n-gram rows, built while the current batch runs (qe_prefill_more_slot)
     std::unique_ptr<flash_ng::RowsAhead> ra;

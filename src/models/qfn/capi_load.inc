@@ -424,8 +424,45 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     disk_tier_config() = DiskTierCfg{};  // [disk-tier-r3] (this engine's: no plan yet)
     disk_tier_config().model_dir = model;
 #endif
-    e->mst.open(model + "/mtp.safetensors");
-    e->mst.open(model + "/mtp-int4.safetensors");
+    // FLASH_MTP_FILE: the QFN-named override (QE_MTP_FILE belongs to the QEngine 27B engine): a byte-compatible
+    // replacement opened instead of the recorded pair (checkpoint.h's mtp_override semantics). Docker mounts
+    // only the model dir, so an override that points at a DIRECTORY is the FLASH_DFLASH_MODEL mistake (a
+    // mounted dir passed as a file): warn and keep the recorded pair instead of dying inside the safetensors open.
+    std::string mtpf = env_str("FLASH_MTP_FILE") ? env_str("FLASH_MTP_FILE") : "";
+    {
+        struct stat mtp_sb;
+        if (!mtpf.empty() && stat(mtpf.c_str(), &mtp_sb) == 0 && S_ISDIR(mtp_sb.st_mode)) {
+            fprintf(stderr, "qflash: WARNING: FLASH_MTP_FILE=%s is a directory: the override is ignored, the recorded "
+                    "MTP pair is opened (point it at the .safetensors file)\n", mtpf.c_str());
+            mtpf.clear();
+        }
+    }
+    // Our INT8 additive route (the served lineage 5f053bdf: e->checkpoint.open(model,true,override) before main's
+    // pair ever saw this file): a model directory that carries qfn-int8-manifest.json opens the MTP block through
+    // the manifest loader — the 11 native INT8 matrices opened strict-validated and cross-checked against the
+    // manifest headers ([flash] validated manifest: ...), recorded names sandboxed, FLASH_MTP_FILE kept as the
+    // byte-compatible relocation (Checkpoint::open resolves it, relative names joined to the model dir). The probe
+    // is Checkpoint::open's own: symlink_status, never exists() — a dangling symlink is the manifest route (the
+    // open refuses it cleanly), not an absence. Without a manifest: exactly main's route below, the recorded pair.
+    std::error_code mpec;
+    const auto mptype = std::filesystem::symlink_status(model + "/qfn-int8-manifest.json", mpec).type();
+    if (!mpec && mptype != std::filesystem::file_type::not_found) {
+        try {
+            e->checkpoint.open(model, true, mtpf);
+        } catch (const std::exception& ex) {  // (no threads stand up yet: release here, as the checkpoint open did in 5f053bdf)
+            fprintf(stderr, "qflash: %s\n", ex.what());
+            delete e;
+            return nullptr;
+        }
+    } else if (!mtpf.empty()) {
+        if (mtpf[0] != '/') mtpf = model + "/" + mtpf;  // (relative to the model dir, as checkpoint.h's resolve_path)
+        fprintf(stderr, "qflash: FLASH_MTP_FILE: MTP opened from %s (replaces the recorded pair)\n", mtpf.c_str());
+        e->mst.open(mtpf);
+    } else {
+        fprintf(stderr, "[flash] MTP: no qfn-int8-manifest.json: the recorded pair is opened (mtp.safetensors + mtp-int4.safetensors)\n");
+        e->mst.open(model + "/mtp.safetensors");
+        e->mst.open(model + "/mtp-int4.safetensors");
+    }
     open_mtp_ft(e->mst, model);
     // the INT8 n-gram table (ngram_int8.safetensors, tools/convert_ngram_int8.py) is pinned instead of the BF16 one when
     // the model directory has it (51.8 instead of 102.4 GB of host memory; KL vs BF16 below the run-to-run noise,
