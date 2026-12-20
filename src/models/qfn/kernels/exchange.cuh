@@ -18,28 +18,16 @@ constexpr int XROWS = PFM;  // rows of the exchange buffers (a whole prefill chu
 // effect, the cause was a load-time copy race; bench/patches/qfn_r4_garbage_hunt_full.patch)
 constexpr int XSLOT = 2;
 // per-row floats of a receive slot: the QSA q heads of one card (3 cards: 8, 2 cards: 12) x (HD + 2) partial records;
-// the q exchange uses qper (x HD). Allocations: the plan's value (3 cards: the former constant 8 x (HD + 2))
-#ifdef QE_Q35
-// [q35-tp3] uneven q-head split (16 heads on 3 cards: 5 / 5 / 6, the extra heads on the last ranks so that a slot read of
-// QPC heads from any rank's first head stays inside the NQ heads). QPC = the exchange slot's capacity (heads per rank,
-// rounded up); qbeg / qown = the rank's first head / a head's owner. Even splits: the same values as below.
-__host__ __device__ __forceinline__ int QPC(const Plan& p) { return (NQ + p.ngpu - 1) / p.ngpu; }
-__host__ __device__ __forceinline__ int qbeg(const Plan& p, int r) {
-    const int b = NQ / p.ngpu, x = NQ % p.ngpu;
-    return r * b + (r > p.ngpu - x ? r - (p.ngpu - x) : 0);
-}
-__host__ __device__ __forceinline__ int qown(const Plan& p, int h) {
-    int r = 0;
-    while (r + 1 < p.ngpu && qbeg(p, r + 1) <= h) r++;
-    return r;
-}
-#else
-__host__ __device__ __forceinline__ int QPC(const Plan& p) { return NQ / p.ngpu; }
-__host__ __device__ __forceinline__ int qbeg(const Plan& p, int r) { return r * QPC(p); }
-__host__ __device__ __forceinline__ int qown(const Plan& p, int h) { return h / QPC(p); }
-#endif
-__host__ __device__ __forceinline__ int xper(const Plan& p) { return QPC(p) * (HD + 2); }
-__host__ __device__ __forceinline__ int qper(const Plan& p) { return QPC(p) * HD; }
+// the q exchange uses qper (x HD). Allocations: the plan's value (3 cards: the former constant 8 x (HD + 2)). The
+// uneven splits (5 ranks: 4 / 5 / 5 / 5 / 5) size every slot to q_capacity and range the copies by q_begin / q_count.
+__host__ __device__ __forceinline__ int QCAP(const Plan& p) { return q_capacity(p.ngpu); }
+__host__ __device__ __forceinline__ int xper(const Plan& p) { return QCAP(p) * (HD + 2); }
+__host__ __device__ __forceinline__ int qper(const Plan& p) { return QCAP(p) * HD; }
+// legacy spellings of the split helpers (the [qfn4-xll*] low-latency exchanges): slot capacity / first head / owner.
+// Same values as q_capacity / q_begin / q_owner (even splits: NQ / ngpu exactly; the uneven q35 split matched too).
+__host__ __device__ __forceinline__ int QPC(const Plan& p) { return q_capacity(p.ngpu); }
+__host__ __device__ __forceinline__ int qbeg(const Plan& p, int r) { return q_begin(r, p.ngpu); }
+__host__ __device__ __forceinline__ int qown(const Plan& p, int h) { return q_owner(h, p.ngpu); }
 // grid (peers, blocks per peer): the last block of a peer raises its flag
 __device__ __forceinline__ void xsend_done(const Xchg& xc, int peer, unsigned s, const Plan& p) {
     __syncthreads();
@@ -63,7 +51,7 @@ struct RowAg {
     unsigned* scnt;       // local per-peer block counters [push kXchgRanks | pull kXchgRanks]
     unsigned* acks[kXchgRanks];    // pull mode: [rank] ack words [ngpu readers] (a reader is done with the owner's rows)
     int rr[2 * kXchgRanks];        // pull mode: rows [rr[2g], rr[2g + 1]) of rank g
-    unsigned pm;          // Comm::pullm (bit 4 i + j: rank i reads rank j's rows)
+    unsigned long long pm;  // Comm::pullm (bit comm_pair_bit(reader, owner): rank reader reads rank owner's rows)
 };
 // Pull variant of k_row_ag (prefill-r4): SM stores into the peers' memory stall this card's memory system for the
 // kernels next to them (tools/mb/mb_gdn.cu), loads of the same bytes from the peer barely. Per directed pair (a.pm bit
@@ -72,8 +60,7 @@ struct RowAg {
 // slot) waits for a pulled peer's flag, copies its rows into the local arrays (P2P loads) and acks in the peer's
 // memory; k_row_ag_fin waits for the pushed peers' rows and for the acks of the peers that read this card's rows (the
 // MoE quantizes them in place next), then advances the sequence.
-static_assert(kMaxTp <= 4, "RowAg::pm / Comm::pullm hold 4 bits per reader");
-__device__ __forceinline__ bool ag_pull(unsigned pm, int reader, int owner) { return (pm >> (4 * reader + owner)) & 1u; }
+__device__ __forceinline__ bool ag_pull(unsigned long long pm, int reader, int owner) { return (pm & (1ull << comm_pair_bit(reader, owner))) != 0ull; }
 __global__ void k_row_ag_mix(RowAg a, int r0, int r1, int rank, int ngpu, unsigned amask) { QE_IDLE_PROBE_SITE;
     const int peer = blockIdx.x >= (unsigned)rank ? blockIdx.x + 1 : blockIdx.x;
     const unsigned s = *a.seq + 1;
@@ -314,10 +301,11 @@ __global__ void k_xsend(const float* __restrict__ part, int m, const __grid_cons
     const int peer = blockIdx.x >= (unsigned)p.rank ? blockIdx.x + 1 : blockIdx.x;
     const unsigned s = *xc.seq + 1;
     float* dst = xc.recv[peer] + ((size_t)(s & (XSLOT - 1)) * p.ngpu + p.rank) * XROWS * xper(p);
-    const int h0 = qbeg(p, peer);
-    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * xper(p) / 2; idx += gridDim.y * blockDim.x) {
-        const int t = idx / (xper(p) / 2), r = idx % (xper(p) / 2);
-        reinterpret_cast<float2*>(dst)[idx] = reinterpret_cast<const float2*>(part + ((size_t)t * NQ + h0) * (HD + 2))[r];
+    const int h0 = q_begin(peer, p.ngpu), nh = q_count(peer, p.ngpu), rw = (HD + 2) / 2;  // float2 per head record
+    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * nh * rw; idx += gridDim.y * blockDim.x) {
+        const int t = idx / (nh * rw), hr = idx - t * nh * rw, hl = hr / rw, r = hr % rw;
+        reinterpret_cast<float2*>(dst)[((size_t)t * QCAP(p) + hl) * rw + r] =
+            reinterpret_cast<const float2*>(part + ((size_t)t * NQ + h0 + hl) * (HD + 2))[r];
     }
     xsend_done(xc, peer, s, p);
 }

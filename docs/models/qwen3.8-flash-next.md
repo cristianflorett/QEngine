@@ -92,6 +92,11 @@ plan either way; the full plan table is printed by the CPU unit test `tests/host
 `QE_HOST_BUDGET_TABLE=1` (a test knob, not a server option). VRAM needs are the same as INT4: resident groups are
 chosen from the free memory reported per card at boot.
 
+**Tested modes.** Converted and served on a five-rank tensor-parallel RTX 3090 host (5 x 24 GB): decode and prefill
+benchmarks, with and without MTP drafts (`FLASH_MTP_K` = 0, 1, 2), the INT8 n-gram table pinned. Other parallel
+layouts exercise the same W8 code paths but have not been benchmarked on an INT8 checkpoint. Speed and quality
+against INT4: to be measured.
+
 **What runs in which precision** (1.3.4.1 default weights; the files store exactly these formats except where noted):
 
 | part | precision | note |

@@ -130,18 +130,11 @@ __global__ void __launch_bounds__(128) k_qsa_dec(const float* __restrict__ qb, c
     } else
     if (threadIdx.x == 0) {
         const unsigned s = *xq.seq + 1;
-#ifdef QE_Q35
-        for (int ow = qown(p, kvh * HPG); ow < qown(p, kvh * HPG + HPG - 1); ow++)  // (the last owner: below)
-            if (GATE != 8 && ow != p.rank) for (unsigned ws_ = 0; (int)(qe_ld_acquire_sys(xq.flags[p.rank] + ow) - s) < 0;) { qe_wsleep(20); QE_WD_POLL(ws_, kWdQsaX, ow, s, qe_ld_acquire_sys(xq.flags[p.rank] + ow)); }
-        const int ow2 = qown(p, kvh * HPG + HPG - 1);
-#else
-        for (int hh = kvh * HPG; hh < kvh * HPG + HPG; hh += QPC(p)) {
-            const int ow = hh / QPC(p);
+        // every owner of a real head of this KV head's group (uneven ranges: a group can span two or three ranks)
+        for (int hh = kvh * HPG; hh < kvh * HPG + HPG; hh++) {
+            const int ow = q_owner(hh, p.ngpu);
             if (GATE != 8 && ow != p.rank) for (unsigned ws_ = 0; (int)(qe_ld_acquire_sys(xq.flags[p.rank] + ow) - s) < 0;) { qe_wsleep(20); QE_WD_POLL(ws_, kWdQsaX, ow, s, qe_ld_acquire_sys(xq.flags[p.rank] + ow)); }
         }
-        const int ow2 = (kvh * HPG + HPG - 1) / QPC(p);
-#endif
-        if (GATE != 8 && ow2 != p.rank) for (unsigned ws_ = 0; (int)(qe_ld_acquire_sys(xq.flags[p.rank] + ow2) - s) < 0;) { qe_wsleep(20); QE_WD_POLL(ws_, kWdQsaX, ow2, s, qe_ld_acquire_sys(xq.flags[p.rank] + ow2)); }
         s_s = s;
     }
     __syncthreads();
@@ -149,16 +142,16 @@ __global__ void __launch_bounds__(128) k_qsa_dec(const float* __restrict__ qb, c
     uint32_t qa[HD / 16][4];
     {
         auto qrow = [&](int h) -> const float* {
-            const int owner = qown(p, h);
+            const int owner = q_owner(h, p.ngpu);
             return owner == p.rank ? qb + ((size_t)t * (NQ + 4) + h) * HD
-                                   : xq.recv[p.rank] + (((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS + t) * qper(p) + (h - qbeg(p, owner)) * HD;
+                                   : xq.recv[p.rank] + (((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS + t) * qper(p) + (h - q_begin(owner, p.ngpu)) * HD;
         };
         auto qrow16 = [&](int h) -> const __half* {  // fp16 rows of a peer (nullptr: own head, fp32)
-            const int owner = qown(p, h);
+            const int owner = q_owner(h, p.ngpu);
             if (qll) return owner == p.rank ? nullptr : qls + (h - kvh * HPG) * HD;  // (shared memory; [qfn4-xllq3] group order)
             return owner == p.rank || !q16 ? nullptr
                  : reinterpret_cast<const __half*>(xq.recv[p.rank] + ((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS * qper(p)) +
-                       (size_t)t * qper(p) + (h - qbeg(p, owner)) * HD;
+                       (size_t)t * qper(p) + (h - q_begin(owner, p.ngpu)) * HD;
         };
         const int h0 = kvh * HPG + g, h1 = kvh * HPG + g + 8;
         const float* q0 = qrow(h0);

@@ -664,11 +664,14 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
             if (qloc) {
                 const int nqx = (NQ - ql) * HD;
                 qsa_proj(L.qx, L.qx4, x_, nullptr, H, qxb_, nqx, m);
-                for (int g = 0, j = 0; g < p_.ngpu; g++)
-                    if (g != p_.rank)
-                        (kv4_ ? k_qsa_prep<true> : k_qsa_prep<false>)<<<dim3(QPC(p_), m), 256, 0, st_>>>(qxb_ + (size_t)(j++) * QPC(p_) * HD, nqx, L.q_norm, L.k_norm, curpos_,
-                                                                     qbuf_, L.kc, L.vc, L.ks, L.vs, p_, QPC(p_), g * QPC(p_), mm_,
-                                                                     nullptr, rbcur_, nullptr, kvmap(L), QllSend());
+                for (int g = 0, j = 0; g < p_.ngpu; g++) {
+                    if (g == p_.rank) continue;
+                    const int nh = q_count(g, p_.ngpu);
+                    (kv4_ ? k_qsa_prep<true> : k_qsa_prep<false>)<<<dim3(nh, m), 256, 0, st_>>>(qxb_ + (size_t)j * HD, nqx, L.q_norm, L.k_norm, curpos_,
+                                                             qbuf_, L.kc, L.vc, L.ks, L.vs, p_, nh, q_begin(g, p_.ngpu), mm_,
+                                                             nullptr, rbcur_, nullptr, kvmap(L), QllSend());
+                    j += nh;
+                }
                 k_qxlocal16<<<dim3(p_.ngpu - 1, std::min(16, (mr + 3) / 4)), 256, 0, st_>>>(qb, mr, xq, p_);
                 KCHK("q local");
             } else {
@@ -1029,7 +1032,7 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
             const bool cstg = xstage_ && xout_ && mr > 8;
             const Xchg xcs = cstg ? xchg_outbox(1, xc, cpar, xper(p_)) : xc;
             if (!pf_ && !cdh && !cstg && p_.ngpu > 1) comm_test_spin(st_);  // test (QE_DECODE_TEST_STORE_US)
-            xb_add(XB_PART, (size_t)mr * (x16o ? (size_t)QPC(p_) * XP16 * 4 : (size_t)xper(p_) * 4) * (p_.ngpu - 1));
+            xb_add(XB_PART, (size_t)mr * (x16o ? (size_t)q_capacity(p_.ngpu) * XP16 * sizeof(float) : (size_t)xper(p_) * sizeof(float)) * (p_.ngpu - 1));
             if (qsa_split_ && !dh && qsa_defers(m, sel_on_)) {  // pipelined: the combine + o_proj in qsa_back
                 // (qsa_defers(m) = x16o && (!cstg || xcs_) && mr == m: the pipelined loop asks it before the chunk)
                 // CE (FLASH_QSA_PIPE_CE): the outbox of this parity is free once its previous side copies finished; the
@@ -1040,7 +1043,7 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                     k_seq_word<<<1, 1, 0, st_>>>(xsw_ + 4 + cpar, xc.seq, qsa_ahead_);
                     CUDA_CHECK(cudaEventRecord(xcf_, st_));
                     CUDA_CHECK(cudaStreamWaitEvent(xcs_, xcf_, 0));
-                    xchg_send(1, xc, cpar, mr, (size_t)QPC(p_) * XP16 * 4, xper(p_), xcs_, xsw_ + 4 + cpar);
+                    xchg_send(1, xc, cpar, mr, (size_t)q_capacity(p_.ngpu) * XP16 * sizeof(float), xper(p_), xcs_, xsw_ + 4 + cpar);
                     CUDA_CHECK(cudaEventRecord(xce_[cpar], xcs_));
                     xce_rec_[cpar] = true;
                 }
@@ -1051,8 +1054,8 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
             } else if (x16o) {
                 CHECK(!psendf_, "fused partial send outside the tagged-word exchange");
                 if (p_.ngpu > 1) k_xsend16<<<dim3(p_.ngpu - 1, std::min(16, (mr + 3) / 4)), 256, 0, st_>>>(attn_x_, mr, xcs, p_);
-                if (cstg) { xchg_send(1, xc, cpar, mr, (size_t)QPC(p_) * XP16 * 4, xper(p_)); ce_prewait(xc); }
-                else xpull(xc, 1, mr, (size_t)QPC(p_) * XP16 * 4, xper(p_));
+                if (cstg) { xchg_send(1, xc, cpar, mr, (size_t)q_capacity(p_.ngpu) * XP16 * sizeof(float), xper(p_)); ce_prewait(xc); }
+                else xpull(xc, 1, mr, (size_t)q_capacity(p_.ngpu) * XP16 * sizeof(float), xper(p_));
                 k_qsa_comb16<<<dim3(ql, mr), HD, 0, st_>>>(attn_x_, mr, prow, ld, abr, ql * HD, xc, p_, nqp * HD, kv4_);
             } else if (xll_on() && comm_.p2p && mr <= 8 && !cstg && !cdh && p_.ngpu > 1) {  // [q35-xll] tags in the data words ([q4int2-review] P2P only: without it the tagged words hung, watchdog trap)
                 if (!psendf_) k_xsend_ll<<<dim3(p_.ngpu - 1, xs_blocks(mr)), 256, 0, st_>>>(attn_x_, mr, xc, p_);
