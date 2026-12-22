@@ -193,3 +193,21 @@ Add to §3:
 7. **Window E: PP2×TP3 vs PP3×TP2 A/B** (§4.3) — one soak restart per arm, qbench + `[layout]`/`[comm]`/expert-cache capture. Highest expected upside of all window items.
 8. **CPU-only plan check** for `FLASH_PP_MAP=0,1,2|3,4,5` (extend `qfn_pp_plan_unit`, run on the rig CPU) — no GPU, no container touched, can run any time.
 
+---
+
+# v3 status re-pin (2026-12-12) — what is dormant vs actionable on the 3-card box
+
+Nothing was executed from §3/§6: the soak stopped cleanly 2026-11-20T09:50:52Z (15 min after the v2 append) and the rig lost three GPUs. Re-measured today (ssh, read-only): `nvidia-smi` → 3× RTX 3090 (230 W caps); host `/proc/meminfo` → `MemTotal 230745748 kB` (220.1 GiB — the missing RAM from §0.1 was added, not found), `MemAvailable 71518328 kB` (≈68 GiB); live workload `qengine-qfn-int4-tp3-220-vision-ctx1048576` (INT4 Q6, TP3, FLASH_PAR=tp, vision, ctx 1M) — someone's live container, do not touch. Migration policy for the stack: `MIGRATION-2.1.md` (this worktree, 2026-12-11).
+
+| Cand. | Status on today's box |
+|---|---|
+| R1 NVLink bring-up | **Dormant** — partner `41:00.0` physically gone; evidence (52.53 GB/s @16:19Z pre-reboot) kept for the 6-card revival |
+| R1B PP2×TP3 (Window E) | **Dormant** — needs 6 cards; §4 analysis stands as the runbook, unrun |
+| R5 layer split | **Dormant** — PP-only |
+| R3 archive/pinning margin | **Zombie** — 68 GiB available is far above the 6–16 s/GB band (was 10.5 GB); PR #34 port dropped per `MIGRATION-2.1.md` Q4 (2.1.0 ships the replacement design). The 12 GB archive cap itself was sized for the old 125 GiB box — on a future INT8 deployment revisit it (and `FLASH_KV_RAM_TOKENS`) against the new RAM: the 275 `archive full` / 109-lost-conversations waste is now cheap to fix. |
+| R2 decode-comm paths (`pull` never timed) | **Actionable** — transport-level, not map-level; today's stock 1.3.6 TP3 auto *does* calibrate (only `pp` skips it, `comm_probe.cuh:405`), so the untested corner is `QE_DECODE_COMM=pull/p2p` vs auto on real qbench legs. Note: applies to whatever model the user chooses; all Nov numbers were INT8. |
+| R4 MTP k A/B, R6 prefill/decode interference | **Actionable but re-based** — the Nov numbers belong to the INT8 soak (stopped); re-measure baseline on the current INT4 Q6 before flipping knobs |
+| R7 FLASH_ROUTE, R8 CPU affinity | Low, unchanged |
+
+**Revival checklist if the three cards come back** (all still open from Nov): (1) Window E first (R1B, biggest modelled delta), (2) coexisting p2p probe on 01/41 + reboot-window link training (R1), (3) comm-path A/B inside the winning map (R2), (4) archive/RAM budget re-sizing against 220 GiB (R3), (5) MTP/layer-split A/B (R4/R5). §1's bottleneck decomposition is methodology, not law — its numbers are historical to the 6-card INT8 soak.
+
